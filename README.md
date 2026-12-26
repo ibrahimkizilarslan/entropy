@@ -9,14 +9,11 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/ibrahimkizilarslan/entropy)](https://go.dev/)
 [![Release](https://img.shields.io/github/v/release/ibrahimkizilarslan/entropy?include_prereleases)](https://github.com/ibrahimkizilarslan/entropy/releases)
 
-> 🚀 **v3.0.0 RELEASED — Security & Reliability Hardening**
-> This release closes out a full engineering-quality pass: fail-closed target
-> validation, an exec-probe allowlist, dial-time SSRF protection, a real
-> production-environment guard, per-target concurrency (no more lock
-> contention between unrelated chaos targets), a responsive Ctrl+C on the
-> random-chaos daemon, and a hardened CI pipeline (`golangci-lint` +
-> `govulncheck` on every PR). **Contains breaking changes** — see
-> [Upgrading to v3.0.0](#upgrading-to-v300) before updating.
+> 🚀 **v3.1.0 — Reliable Rollback**
+> Faults are now reverted on every way a run can end: success, a failed probe,
+> `Ctrl+C`, `entropy stop`, and a crash followed by `entropy cleanup` or the
+> next run. Upgrading is recommended, as v3.0.0 leaves faults behind when a
+> scenario fails. See [Upgrading to v3.1.0](#upgrading-to-v310).
 
 Entropy is a **developer-first, platform-agnostic chaos engineering engine** designed to inject controlled faults into distributed microservice environments.
 
@@ -158,7 +155,7 @@ You can install Entropy using Go or by building from source.
 This installs the binary to your `$GOPATH/bin` folder, allowing you to run it from anywhere.
 
 ```bash
-go install github.com/ibrahimkizilarslan/entropy/cmd/entropy@latest
+go install github.com/ibrahimkizilarslan/entropy/v3/cmd/entropy@latest
 ```
 > [!TIP]
 > Ensure your Go bin directory is in your system's `PATH`.
@@ -265,6 +262,22 @@ go test -tags integration ./tests/integration
 ```
 
 ---
+
+## Upgrading to v3.1.0
+
+If you installed Entropy with `go install`, run the command from
+[Installation](#installation) again. The old path without `/v3` installs v1.2.0.
+
+Some commands behave differently:
+
+- `stop` and `pause` fail if the target is not running.
+- `inject --duration N` keeps running until the fault is reverted.
+- `cleanup` reverts only the faults that Entropy recorded.
+- `cleanup`, `registry clear`, `stop` and `scenario run` exit with a non-zero
+  status if a fault could not be reverted.
+
+Stop a running v3.0.0 daemon before you upgrade. See the
+[v3.1.0 changelog entry](CHANGELOG.md#310---2026-12-26) for all changes.
 
 ## Upgrading to v3.0.0
 

@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
 )
 
 func TestInitCommandWithoutCompose(t *testing.T) {

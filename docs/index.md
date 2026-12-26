@@ -18,7 +18,7 @@ Use one of the following methods:
 
 ```bash
 # Install latest binary with Go
-go install github.com/ibrahimkizilarslan/entropy/cmd/entropy@latest
+go install github.com/ibrahimkizilarslan/entropy/v3/cmd/entropy@latest
 
 # Or clone and build
 git clone https://github.com/ibrahimkizilarslan/entropy.git

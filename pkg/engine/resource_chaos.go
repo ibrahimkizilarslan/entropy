@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // TargetLimits are the CPU and memory limits of a target. Zero means

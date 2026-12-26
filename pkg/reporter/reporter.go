@@ -7,7 +7,7 @@ import (
 	"html/template"
 	"os"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
 )
 
 type ReportData struct {

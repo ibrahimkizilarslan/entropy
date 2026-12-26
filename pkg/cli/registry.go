@@ -4,8 +4,8 @@ import (
 	"context"
 	"os"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 	"github.com/pterm/pterm"
 	"github.com/spf13/cobra"
 )

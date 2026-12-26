@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // MockRuntime is a test double implementing ContainerRuntime.

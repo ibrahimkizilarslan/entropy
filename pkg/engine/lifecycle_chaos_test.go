@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 func TestLifecycleChaos_RecordsBeforeAndClearsAfter(t *testing.T) {

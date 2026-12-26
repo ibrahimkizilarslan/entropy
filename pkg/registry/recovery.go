@@ -9,7 +9,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/utils"
 )
 
 // Reverter is the minimal interface the recovery engine needs to revert chaos.

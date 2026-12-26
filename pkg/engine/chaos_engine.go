@@ -10,9 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
-	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/utils"
 )
 
 // MaxHistorySize limits the number of event records kept in memory.

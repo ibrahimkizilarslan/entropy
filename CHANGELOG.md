@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-26
+
 This release makes rollback work on every way a run can end. Before it, faults
 were left behind whenever a scenario failed, and in most cases after Ctrl+C or
 when the daemon was stopped.
@@ -36,6 +38,9 @@ when the daemon was stopped.
   whole number of seconds are rejected.
 - Scenario actions get the same default parameters as `chaos.yaml`, and unknown
   actions are rejected before the scenario starts.
+- `go install` can install v3. The module path lacked the `/v3` suffix that Go
+  requires, so `@latest` silently installed v1.2.0. The path is now
+  `github.com/ibrahimkizilarslan/entropy/v3/cmd/entropy`.
 - Entropy processes that run at the same time no longer overwrite each other's
   records in the fault registry.
 

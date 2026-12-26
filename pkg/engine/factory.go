@@ -3,7 +3,7 @@ package engine
 import (
 	"os"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // RuntimeName maps the accepted spellings of a runtime to the name that is

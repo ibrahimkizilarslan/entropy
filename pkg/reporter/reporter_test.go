@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
 )
 
 func TestGenerateJSONReport(t *testing.T) {

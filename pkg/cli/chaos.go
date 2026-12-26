@@ -9,11 +9,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
-	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
-	"github.com/ibrahimkizilarslan/entropy/pkg/worker"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/utils"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/worker"
 	"github.com/pterm/pterm"
 	"github.com/spf13/cobra"
 )

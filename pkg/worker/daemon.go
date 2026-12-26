@@ -7,9 +7,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
-	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/utils"
 )
 
 const stopRequestPollInterval = 500 * time.Millisecond

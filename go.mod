@@ -1,4 +1,4 @@
-module github.com/ibrahimkizilarslan/entropy
+module github.com/ibrahimkizilarslan/entropy/v3
 
 go 1.26.5
 
