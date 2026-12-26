@@ -58,72 +58,69 @@ var registryClearCmd = &cobra.Command{
 			return
 		}
 
-		active := reg.ListActive()
-		if len(active) == 0 {
-			pterm.Success.Println("No active chaos injections to clear.")
-			return
-		}
-
-		ctx := context.Background()
-		netIface := os.Getenv("ENTROPY_NET_INTERFACE")
-
-		// Track which runtimes we have records for to avoid instantiating unneeded ones
-		needsDocker := false
-		needsK8s := false
-		for _, rec := range active {
-			if rec.Runtime == "docker" {
-				needsDocker = true
-			} else if rec.Runtime == "kubernetes" {
-				needsK8s = true
-			}
-		}
-
-		spinner, _ := pterm.DefaultSpinner.Start("Reverting orphaned faults...")
-
-		var results []registry.RecoveryResult
-
-		if needsDocker {
-			rt, err := engine.GetRuntime("docker", nil)
-			if err == nil {
-				res := reg.RecoverOrphans(ctx, "docker", nil, true, rt, netIface)
-				results = append(results, res...)
-				rt.Close()
-			} else {
-				spinner.Fail("Docker runtime error")
-				pterm.Warning.Printf("Failed to initialize Docker runtime for cleanup: %v\n", err)
-			}
-		}
-
-		if needsK8s {
-			rt, err := engine.GetRuntime("kubernetes", nil)
-			if err == nil {
-				res := reg.RecoverOrphans(ctx, "kubernetes", nil, true, rt, netIface)
-				results = append(results, res...)
-				rt.Close()
-			} else {
-				spinner.Fail("Kubernetes runtime error")
-				pterm.Warning.Printf("Failed to initialize Kubernetes runtime for cleanup: %v\n", err)
-			}
-		}
-
-		spinner.Success("Clear operation finished.")
-
-		var failed int
-		for _, r := range results {
-			if r.Err != nil {
-				failed++
-				pterm.Error.Printf("[%s] Failed to revert %s: %v\n", r.Target, string(r.FaultType), r.Err)
-			} else {
-				pterm.Success.Printf("[%s] Reverted %s\n", r.Target, string(r.FaultType))
-			}
-		}
-
-		if failed > 0 {
-			pterm.Warning.Printf("%d faults could not be reverted automatically. Manual intervention may be required.\n", failed)
-		} else if len(results) > 0 {
-			pterm.Success.Println("All orphaned faults have been successfully reverted.")
+		if !revertRecorded(reg, "docker", "kubernetes") {
+			os.Exit(1)
 		}
 	},
+}
+
+// revertRecorded reverts every open fault of the given runtimes, prints the
+// outcome of each and reports whether all of them were reverted.
+func revertRecorded(reg *registry.FaultRegistry, runtimes ...string) bool {
+	open := make(map[string]int)
+	for _, rec := range reg.ListActive() {
+		open[rec.Runtime]++
+	}
+
+	total, failed := 0, 0
+	for _, name := range runtimes {
+		if open[name] == 0 {
+			continue
+		}
+		rt, err := engine.GetRuntime(name, nil)
+		if err != nil {
+			pterm.Error.Printf("Failed to connect to %s: %v\n", name, err)
+			total += open[name]
+			failed += open[name]
+			continue
+		}
+		results := reg.RecoverOrphans(context.Background(), name, nil, true, rt, os.Getenv("ENTROPY_NET_INTERFACE"))
+		rt.Close()
+		for _, r := range results {
+			total++
+			if r.Err != nil {
+				failed++
+				pterm.Error.Printf("[%s] Failed to revert %s: %v\n", r.Target, r.FaultType, r.Err)
+			} else {
+				pterm.Success.Printf("[%s] Reverted %s\n", r.Target, r.FaultType)
+			}
+		}
+	}
+
+	switch {
+	case total == 0:
+		pterm.Success.Println("No active faults are recorded.")
+	case failed > 0:
+		pterm.Error.Printf("%d of %d fault(s) could not be reverted. They are still recorded, so the command can be run again.\n", failed, total)
+	default:
+		pterm.Success.Printf("All %d recorded fault(s) were reverted.\n", total)
+	}
+	return failed == 0
+}
+
+// countOwnedBy counts the open faults that the given entropy process injected.
+func countOwnedBy(pid int) int {
+	reg, err := registry.Open(os.Getenv("ENTROPY_REGISTRY_PATH"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, rec := range reg.ListActive() {
+		if rec.OwnerPID == pid {
+			n++
+		}
+	}
+	return n
 }
 
 func init() {

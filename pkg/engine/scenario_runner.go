@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
@@ -11,6 +12,10 @@ import (
 // DefaultStepTimeout is the maximum time a single inject or probe step can take
 // before being cancelled. This prevents indefinite hangs from stuck API calls.
 const DefaultStepTimeout = 60 * time.Second
+
+// rollbackTimeout bounds a whole rollback, so that an unresponsive container
+// runtime cannot keep the process alive forever.
+const rollbackTimeout = 2 * time.Minute
 
 type ScenarioResult struct {
 	Success           bool
@@ -28,8 +33,6 @@ type ScenarioRunner struct {
 	config      *config.ScenarioConfig
 	logCb       func(string)
 	runtime     ContainerRuntime
-	stopped     []string
-	paused      []string
 	runtimeType string
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -49,6 +52,25 @@ func NewScenarioRunner(cfg *config.ScenarioConfig, runtimeType string, logCb fun
 	}
 }
 
+// Cancel makes Run return as soon as possible. The caller still has to call
+// RevertAll once Run has returned.
+func (r *ScenarioRunner) Cancel() {
+	r.cancel()
+}
+
+// injectTargets lists the targets that the scenario injects faults into.
+func (r *ScenarioRunner) injectTargets() []string {
+	var targets []string
+	for _, step := range r.config.Steps {
+		if step.Type == "inject" {
+			targets = append(targets, step.Target)
+		}
+	}
+	return targets
+}
+
+// Run executes the scenario. Injected faults stay in place when it returns;
+// the caller must call RevertAll afterwards, whatever the result is.
 func (r *ScenarioRunner) Run() ScenarioResult {
 	res := ScenarioResult{
 		TotalSteps: len(r.config.Steps),
@@ -68,10 +90,21 @@ func (r *ScenarioRunner) Run() ScenarioResult {
 			return res
 		}
 		r.runtime = dc
-		defer dc.Close()
-	} else {
-		// If runtime was already injected (e.g. by tests), we still want to ensure it gets closed
-		defer r.runtime.Close()
+
+		reg, err := AttachRegistry(dc)
+		if err != nil {
+			r.logCb(fmt.Sprintf("[Warning] Fault registry unavailable, faults will not survive a crash: %v", err))
+		} else {
+			// An earlier run may have been killed before it could roll back.
+			for _, rec := range reg.RecoverOrphans(r.ctx, RuntimeName(r.runtimeType), r.injectTargets(), false, dc, os.Getenv("ENTROPY_NET_INTERFACE")) {
+				if rec.Err != nil {
+					res.Success = false
+					res.Error = fmt.Sprintf("a fault from an earlier run is still active on '%s' (%s): %v", rec.Target, rec.FaultType, rec.Err)
+					return res
+				}
+				r.logCb(fmt.Sprintf("[System] Reverted leftover %s on %s from an earlier run", rec.FaultType, rec.Target))
+			}
+		}
 	}
 
 	// 2A: Pre-scenario steady-state check
@@ -113,20 +146,6 @@ func (r *ScenarioRunner) Run() ScenarioResult {
 		} else if step.Type == "inject" {
 			actionName := step.Action.Name
 			r.logCb(fmt.Sprintf("Injecting %s into %s", actionName, step.Target))
-
-			if actionName == "stop" {
-				r.stopped = append(r.stopped, step.Target)
-			} else if actionName == "pause" {
-				r.paused = append(r.paused, step.Target)
-			} else if actionName == "restart" {
-				// Remove from stopped if it's restarted during the scenario
-				for j, t := range r.stopped {
-					if t == step.Target {
-						r.stopped = append(r.stopped[:j], r.stopped[j+1:]...)
-						break
-					}
-				}
-			}
 
 			// Create a per-step context with timeout to prevent indefinite hangs
 			stepCtx, stepCancel := context.WithTimeout(r.ctx, DefaultStepTimeout)
@@ -180,34 +199,24 @@ func (r *ScenarioRunner) Run() ScenarioResult {
 	return res
 }
 
-func (r *ScenarioRunner) RevertAll() {
-	r.logCb("\n[System] Initiating graceful rollback...")
-	// Cancel any in-flight steps first
-	if r.cancel != nil {
-		r.cancel()
-	}
-
+// RevertAll reverts every fault the scenario injected and closes the runtime.
+// It must not be called while Run is still executing. Faults that could not
+// be reverted are reported in the error and stay in the fault registry.
+func (r *ScenarioRunner) RevertAll() error {
+	r.cancel()
 	if r.runtime == nil {
-		return
+		return nil // never got as far as injecting anything
 	}
+	defer r.runtime.Close()
 
-	r.runtime.CleanupAll(context.Background()) // network and resource chaos
+	r.logCb("\n[System] Rolling back injected faults...")
+	ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
 
-	if r.runtimeType == "docker" {
-		for _, target := range r.stopped {
-			r.logCb(fmt.Sprintf("Rollback: Restarting container %s", target))
-			if _, err := r.runtime.RestartContainer(context.Background(), target, 10); err != nil {
-				r.logCb(fmt.Sprintf("[Error] Failed to restart container %s: %v", target, err))
-			}
-		}
-		for _, target := range r.paused {
-			r.logCb(fmt.Sprintf("Rollback: Unpausing container %s", target))
-			if _, err := r.runtime.UnpauseContainer(context.Background(), target); err != nil {
-				r.logCb(fmt.Sprintf("[Error] Failed to unpause container %s: %v", target, err))
-			}
-		}
-	} else if r.runtimeType == "kubernetes" {
-		r.logCb("[System] Kubernetes controllers automatically recreate deleted pods; no manual restart required.")
+	if err := r.runtime.CleanupAll(ctx); err != nil {
+		r.logCb(fmt.Sprintf("[Error] Rollback incomplete: %v", err))
+		return err
 	}
 	r.logCb("[System] Rollback complete.")
+	return nil
 }

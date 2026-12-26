@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
 )
@@ -45,11 +47,6 @@ func TestScenarioRunner_Run_Success(t *testing.T) {
 		t.Errorf("Expected 1 StopContainer call, got %d", mock.CallCount("StopContainer"))
 	}
 
-	// Verify internal state for rollback
-	if len(runner.stopped) != 1 || runner.stopped[0] != "service-a" {
-		t.Errorf("Expected runner to track stopped container 'service-a', got %v", runner.stopped)
-	}
-
 	// Check logs
 	logStr := strings.Join(logs, "\n")
 	if !strings.Contains(logStr, "Running Scenario: Test Scenario") {
@@ -59,24 +56,50 @@ func TestScenarioRunner_Run_Success(t *testing.T) {
 
 func TestScenarioRunner_RevertAll(t *testing.T) {
 	mock := NewMockRuntime()
-	cfg := &config.ScenarioConfig{Name: "Test Revert"}
-	runner := NewScenarioRunner(cfg, "docker", nil)
+	runner := NewScenarioRunner(&config.ScenarioConfig{Name: "Test Revert"}, "docker", nil)
 	runner.runtime = mock
 
-	// Manually set state as if actions had been executed
-	runner.stopped = append(runner.stopped, "service-a", "service-b")
-	runner.paused = append(runner.paused, "service-c")
-
-	runner.RevertAll()
-
-	// Should restart stopped containers
-	if mock.CallCount("RestartContainer") != 2 {
-		t.Errorf("Expected 2 RestartContainer calls for rollback, got %d", mock.CallCount("RestartContainer"))
+	if err := runner.RevertAll(); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if mock.CallCount("CleanupAll") != 1 || mock.CallCount("Close") != 1 {
+		t.Errorf("expected one CleanupAll and one Close call, got %v", mock.Calls)
 	}
 
-	// Should unpause paused containers
-	if mock.CallCount("UnpauseContainer") != 1 {
-		t.Errorf("Expected 1 UnpauseContainer call for rollback, got %d", mock.CallCount("UnpauseContainer"))
+	mock.CleanupErr = errors.New("daemon unavailable")
+	if err := runner.RevertAll(); err == nil {
+		t.Error("a failed rollback must be reported")
+	}
+}
+
+// The runtime must still be open when the rollback runs.
+func TestScenarioRunner_RunLeavesRuntimeOpen(t *testing.T) {
+	mock := NewMockRuntime()
+	runner := NewScenarioRunner(&config.ScenarioConfig{Name: "Open"}, "docker", nil)
+	runner.runtime = mock
+	runner.Run()
+	if mock.CallCount("Close") != 0 {
+		t.Error("Run closed the runtime before the rollback")
+	}
+}
+
+func TestScenarioRunner_CancelInterruptsWait(t *testing.T) {
+	runner := NewScenarioRunner(&config.ScenarioConfig{
+		Name:  "Cancel",
+		Steps: []config.ScenarioStep{{Type: "wait", DurationS: 60}},
+	}, "docker", nil)
+	runner.runtime = NewMockRuntime()
+
+	done := make(chan ScenarioResult, 1)
+	go func() { done <- runner.Run() }()
+	runner.Cancel()
+	select {
+	case res := <-done:
+		if res.Success {
+			t.Error("a cancelled scenario must not succeed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after Cancel")
 	}
 }
 

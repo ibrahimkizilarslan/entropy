@@ -116,3 +116,25 @@ steps:
 		t.Errorf("expected 1 step, got %d", len(cfg.Steps))
 	}
 }
+
+func TestLoadScenario_ActionDefaultsAndValidation(t *testing.T) {
+	load := func(action string) (*ScenarioConfig, error) {
+		path := filepath.Join(t.TempDir(), "scenario.yaml")
+		content := "name: t\nhypothesis: h\nsteps:\n  - inject:\n      target: web\n      action:\n        name: " + action + "\n"
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadScenario(path)
+	}
+
+	cfg, err := load("limit_memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Steps[0].Action.MemoryMB; got != 128 {
+		t.Errorf("expected the default of 128 MB, got %d", got)
+	}
+	if _, err := load("explode"); err == nil {
+		t.Error("an unknown action must be rejected before the scenario starts")
+	}
+}

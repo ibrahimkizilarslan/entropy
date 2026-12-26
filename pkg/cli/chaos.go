@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
 	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
 	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
 	"github.com/ibrahimkizilarslan/entropy/pkg/worker"
 	"github.com/pterm/pterm"
@@ -95,6 +99,10 @@ var startCmd = &cobra.Command{
 	},
 }
 
+// stopTimeout is how long `entropy stop` waits for the daemon to revert its
+// faults and exit.
+const stopTimeout = 2 * time.Minute
+
 var stopCmd = &cobra.Command{
 	Use:   "stop",
 	Short: "Stop a running background chaos engine",
@@ -108,16 +116,36 @@ var stopCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		pterm.Info.Printf("Sending SIGTERM to PID %d...\n", *pid)
+		pterm.Info.Printf("Stopping the chaos engine (PID %d) and reverting its faults...\n", *pid)
 		proc, err := os.FindProcess(*pid)
+		if err == nil {
+			err = proc.Signal(getTerminateSignal())
+		}
 		if err != nil {
-			pterm.Warning.Printf("Could not find process %d: %v\n", *pid, err)
-		} else if err := proc.Signal(getTerminateSignal()); err != nil {
-			pterm.Warning.Printf("Could not send signal to PID %d: %v\n", *pid, err)
+			// Always the case on Windows, which cannot signal another process.
+			err = state.RequestStop(*pid)
+		}
+		if err != nil {
+			pterm.Error.Printf("Could not reach PID %d: %v\n", *pid, err)
+			os.Exit(1)
+		}
+
+		deadline := time.Now().Add(stopTimeout)
+		for state.IsAlive(*pid) {
+			if time.Now().After(deadline) {
+				pterm.Error.Printf("PID %d is still running after %s. See %s.\n", *pid, stopTimeout, state.LogFile())
+				os.Exit(1)
+			}
+			time.Sleep(200 * time.Millisecond)
 		}
 
 		_ = state.Clear()
 		pterm.Success.Printf("Chaos engine (PID %d) has been stopped.\n", *pid)
+
+		if n := countOwnedBy(*pid); n > 0 {
+			pterm.Error.Printf("%d fault(s) could not be reverted. Run 'entropy cleanup' to try again.\n", n)
+			os.Exit(1)
+		}
 	},
 }
 
@@ -188,7 +216,11 @@ var injectCmd = &cobra.Command{
 			CPUs:        cpu,
 			MemoryMB:    memory,
 		}
-		if cmd.Flags().Changed("duration") {
+		if duration < 0 {
+			pterm.Error.Println("--duration must not be negative")
+			os.Exit(1)
+		}
+		if duration > 0 {
 			spec.Duration = &duration
 		}
 
@@ -209,14 +241,53 @@ var injectCmd = &cobra.Command{
 		}
 		defer dc.Close()
 
-		info, err := engine.Dispatch(context.Background(), spec, dc, target)
-		if err != nil {
-			pterm.Error.Println(err)
+		if _, err := engine.AttachRegistry(dc); err != nil {
+			pterm.Error.Printf("Refusing to inject: the fault registry is not available: %v\n", err)
 			os.Exit(1)
 		}
 
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		info, err := engine.Dispatch(ctx, spec, dc, target)
+		if err != nil {
+			pterm.Error.Println(err)
+			revertInjected(dc) // the action may have been applied in part
+			os.Exit(1)
+		}
 		pterm.Success.Printf("Injected %s into %s (Status: %s)\n", action, target, info.Status)
+
+		if action == "restart" {
+			return // nothing to revert
+		}
+		if duration == 0 {
+			pterm.Info.Println("The fault stays active. Run 'entropy cleanup' to revert it.")
+			return
+		}
+
+		pterm.Info.Printf("Reverting in %ds. Press Ctrl+C to revert now.\n", duration)
+		select {
+		case <-time.After(time.Duration(duration) * time.Second):
+		case <-ctx.Done():
+		}
+		if !revertInjected(dc) {
+			os.Exit(1)
+		}
+		pterm.Success.Printf("Reverted %s on %s\n", action, target)
 	},
+}
+
+// revertInjected reverts what this process injected and reports whether that
+// worked.
+func revertInjected(rt engine.ContainerRuntime) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := rt.CleanupAll(ctx); err != nil {
+		pterm.Error.Printf("Could not revert: %v\n", err)
+		pterm.Info.Println("The fault is still recorded. Run 'entropy cleanup' to try again.")
+		return false
+	}
+	return true
 }
 
 func init() {
@@ -240,45 +311,30 @@ func init() {
 	injectCmd.Flags().Int("loss", 20, "Packet loss %")
 	injectCmd.Flags().Float64("cpu", 0.25, "CPU quota")
 	injectCmd.Flags().Int("memory", 128, "Memory limit MB")
-	injectCmd.Flags().Int("duration", 0, "Auto-restore after N seconds")
+	injectCmd.Flags().Int("duration", 0, "Revert after N seconds; the command keeps running until then (0: leave the fault active)")
 }
 
 var cleanupCmd = &cobra.Command{
 	Use:   "cleanup",
 	Short: "Emergency cleanup: revert all active faults",
-	Long: `Connects to the container runtime and reverts any lingering chaos injections.
-This removes active network constraints (tc rules), cancels pending resource
-restore timers, and unpauses any paused containers.
+	Long: `Reverts every fault that is still open in the fault registry for the selected
+runtime: starts stopped containers, unpauses paused ones, removes tc rules and
+restores the original CPU and memory limits.
 
-Use this command after an unexpected exit or crash to ensure no leftover
-faults are affecting your services.`,
+Use this command after an unexpected exit or crash. Containers that Entropy did
+not touch are left alone.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		pterm.Info.Println("Connecting to runtime for emergency cleanup...")
+		if pid := utils.NewStateManager("").RunningPID(); pid != nil {
+			pterm.Warning.Printf("A chaos engine is running (PID %d) and will keep injecting faults. Run 'entropy stop' to stop it.\n", *pid)
+		}
 
-		rt, err := engine.GetRuntime(runtimeType, nil)
+		reg, err := registry.Open(os.Getenv("ENTROPY_REGISTRY_PATH"))
 		if err != nil {
-			pterm.Error.Printf("Failed to connect to %s runtime: %v\n", runtimeType, err)
+			pterm.Error.Printf("Failed to open registry: %v\n", err)
 			os.Exit(1)
 		}
-		defer rt.Close()
-
-		// Revert network and resource chaos
-		rt.CleanupAll(context.Background())
-		pterm.Success.Println("Network and resource chaos rules cleared.")
-
-		// Attempt to unpause any paused containers (Docker only)
-		if runtimeType == "docker" || runtimeType == "" {
-			containers, err := rt.ListContainers(context.Background(), true)
-			if err == nil {
-				for _, c := range containers {
-					if c.Status == "paused" {
-						pterm.Info.Printf("Unpausing container: %s\n", c.Name)
-						_, _ = rt.UnpauseContainer(context.Background(), c.Name)
-					}
-				}
-			}
+		if !revertRecorded(reg, engine.RuntimeName(runtimeType)) {
+			os.Exit(1)
 		}
-
-		pterm.Success.Println("Emergency cleanup complete.")
 	},
 }

@@ -36,15 +36,15 @@ safety:
 2. **Action Selection:** Every `interval` seconds, the engine wakes up.
 3. **Safety Check:** The engine evaluates its safety rules:
     * Is it still within the `cooldown` period from the last injection? If yes, it sleeps.
-    * Would stopping another container exceed `max_down`? If yes, it skips destructive lifecycle actions.
+    * Are `max_down` targets already stopped or paused? If yes, it brings one of them back instead of injecting a new fault.
 4. **Execution:** If safety checks pass, it randomly selects a target from `targets` and an action from `actions`. It then applies the fault.
-5. **Revert:** If the action has a `duration` (like network latency or resource limits), Entropy automatically schedules a background task to revert the fault after the duration expires.
+5. **Revert:** Faults with a `duration` (network and resource faults) are reverted when it expires. Everything that is still active is reverted when the engine stops.
 6. **Monitoring:** You can view what the engine is doing by running `entropy logs`.
 
 ## Safety Mechanisms
 
 Entropy is designed for local development, meaning it must be careful not to destroy your development environment completely.
 
-*   **`max_down`**: This is a critical safety constraint. It tracks the state of all targeted containers. If `max_down` is set to `1`, and `service-a` is currently stopped, Entropy will *not* stop `service-b` until `service-a` recovers. This prevents total system collapse.
+*   **`max_down`**: The maximum number of targets that may be stopped or paused at the same time. Once it is reached and the `cooldown` has passed, the engine recovers one of those targets before it injects anything else.
 *   **`cooldown`**: Ensures there is a breathing period between faults. If an action is injected, the engine will not inject another fault until the `cooldown` period has passed, giving orchestrators (like Docker Swarm or Kubernetes in future versions) time to react and recover.
-*   **Automatic Rollback**: For temporary faults like CPU throttling or network latency, the engine tracks the injected state and guarantees it will be rolled back after the configured duration. If the engine crashes, `entropy cleanup` can be run to manually revert these states.
+*   **Automatic Rollback**: The engine reverts all of its faults when it is stopped. If it is killed, the next `entropy start` on the same targets reverts what was left behind; `entropy cleanup` does so immediately.

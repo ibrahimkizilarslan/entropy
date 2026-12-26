@@ -7,6 +7,60 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+This release makes rollback work on every way a run can end. Before it, faults
+were left behind whenever a scenario failed, and in most cases after Ctrl+C or
+when the daemon was stopped.
+
+### Fixed
+- A failed scenario now rolls back before the process exits. Previously
+  `os.Exit` skipped the deferred rollback (#49).
+- Ctrl+C during a scenario no longer races with the rollback. The scenario is
+  cancelled, the rollback runs to completion, and only then does the process
+  exit with status 130. A second Ctrl+C skips the rollback.
+- CPU limits are now removed on rollback. Docker ignores a quota of 0 in an
+  update, so the old code never lifted the limit. The original limits are
+  recorded before the fault and restored exactly (#50).
+- `limit_memory` works on containers without a swap limit, and `limit_cpu`
+  works on containers created with `--cpus` (`cpus:` in Compose). Docker used
+  to reject both.
+- `inject --duration` reverts the fault. The command now keeps running until
+  the duration is over (#50).
+- The daemon finishes its rollback before it exits, and `entropy stop` waits
+  for that instead of reporting success right away (#51).
+- `entropy stop` stops the daemon on Windows (#54). A daemon started with
+  `--detach` is no longer tied to the terminal there, so Ctrl+C or closing the
+  window does not affect it.
+- The random engine no longer stalls once `max_down` is reached. It brings a
+  target back and continues (#52).
+- `wait: 1m` waits for one minute instead of one second. Values that are not a
+  whole number of seconds are rejected.
+- Scenario actions get the same default parameters as `chaos.yaml`, and unknown
+  actions are rejected before the scenario starts.
+- Entropy processes that run at the same time no longer overwrite each other's
+  records in the fault registry.
+
+### Changed
+- Scenarios and `inject` record their faults in the registry, and `stop` and
+  `pause` are recorded as well. After a crash, the next run on the same target
+  or `entropy cleanup` reverts them.
+- `entropy cleanup` reverts exactly the recorded faults and reports the result
+  of each. It no longer unpauses containers that Entropy did not pause.
+- `stop` and `pause` fail if the target is not running, because the rollback
+  would otherwise start a container that was down before the run.
+- `cleanup`, `registry clear`, `stop` and `scenario run` exit with a non-zero
+  status if a fault could not be reverted. The fault stays recorded.
+
+### Added
+- Integration tests that check every fault on every exit path against a real
+  Docker daemon, and a CI job that runs them.
+- CI runs the unit tests on Windows and macOS as well.
+
+### Known limitations
+- Docker cannot remove a memory limit from a running container. If there was
+  none before the fault, the limit is set to the total memory of the host.
+- The changes to the Kubernetes runtime compile and follow the same design, but
+  have not been tested against a cluster.
+
 ## [3.0.0] - 2026-07-18
 
 This release closes out a full engineering-quality pass across security,

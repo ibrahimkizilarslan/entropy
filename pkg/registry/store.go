@@ -46,6 +46,12 @@ func Open(path string) (*FaultRegistry, error) {
 		records: make(map[string]*FaultRecord),
 	}
 
+	unlock, err := r.lockFile()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		// First run — start with an empty registry
@@ -83,15 +89,15 @@ func (r *FaultRegistry) Write(record FaultRecord) (string, error) {
 		record.InjectedAt = time.Now().UTC()
 	}
 
-	r.mu.Lock()
-	r.records[record.ID] = &record
-	r.mu.Unlock()
+	if record.OwnerPID == 0 {
+		record.OwnerPID = os.Getpid()
+	}
 
-	if err := r.persist(); err != nil {
-		// Roll back the in-memory write on persistence failure so state stays consistent.
-		r.mu.Lock()
-		delete(r.records, record.ID)
-		r.mu.Unlock()
+	err := r.update(func(records map[string]*FaultRecord) error {
+		records[record.ID] = &record
+		return nil
+	})
+	if err != nil {
 		return "", fmt.Errorf("registry: failed to persist after Write: %w", err)
 	}
 
@@ -101,22 +107,26 @@ func (r *FaultRegistry) Write(record FaultRecord) (string, error) {
 // MarkReverted marks a fault record as successfully reverted and persists the change.
 // It is idempotent: calling it on an already-reverted record is a no-op.
 func (r *FaultRegistry) MarkReverted(id string) error {
-	r.mu.Lock()
-	rec, ok := r.records[id]
-	if !ok {
-		r.mu.Unlock()
-		return fmt.Errorf("registry: record %q not found", id)
-	}
-	if rec.Reverted {
-		r.mu.Unlock()
-		return nil // idempotent
-	}
-	now := time.Now().UTC()
-	rec.Reverted = true
-	rec.RevertedAt = &now
-	r.mu.Unlock()
+	r.mu.RLock()
+	_, known := r.records[id]
+	r.mu.RUnlock()
 
-	return r.persist()
+	return r.update(func(records map[string]*FaultRecord) error {
+		rec, ok := records[id]
+		if !ok {
+			if known {
+				// Another process already reverted and collected it.
+				return nil
+			}
+			return fmt.Errorf("registry: record %q not found", id)
+		}
+		if !rec.Reverted {
+			now := time.Now().UTC()
+			rec.Reverted = true
+			rec.RevertedAt = &now
+		}
+		return nil
+	})
 }
 
 // ListActive returns all FaultRecords that have not yet been reverted.
@@ -151,21 +161,27 @@ func (r *FaultRegistry) ListAll() []FaultRecord {
 // GarbageCollect removes all records that have been reverted, freeing disk space.
 // Returns the number of records removed.
 func (r *FaultRegistry) GarbageCollect() (int, error) {
-	r.mu.Lock()
-	removed := 0
-	for id, rec := range r.records {
-		if rec.Reverted {
-			delete(r.records, id)
-			removed++
-		}
+	r.mu.RLock()
+	pending := false
+	for _, rec := range r.records {
+		pending = pending || rec.Reverted
 	}
-	r.mu.Unlock()
-
-	if removed == 0 {
+	r.mu.RUnlock()
+	if !pending {
 		return 0, nil
 	}
 
-	if err := r.persist(); err != nil {
+	removed := 0
+	err := r.update(func(records map[string]*FaultRecord) error {
+		for id, rec := range records {
+			if rec.Reverted {
+				delete(records, id)
+				removed++
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, fmt.Errorf("registry: GarbageCollect persist failed: %w", err)
 	}
 	return removed, nil
@@ -176,26 +192,104 @@ func (r *FaultRegistry) Path() string {
 	return r.path
 }
 
-// persist writes the in-memory state to disk atomically using the
-// write-temp → fsync → rename pattern. This guarantees that the registry
-// file is never left in a partially-written (corrupt) state after a crash.
+const (
+	lockRetryInterval = 10 * time.Millisecond
+	lockTimeout       = 15 * time.Second
+	// lockStaleAfter is far longer than one update takes, so an older lock
+	// can only belong to a process that died while holding it.
+	lockStaleAfter = 10 * time.Second
+)
+
+// lockFile takes the inter-process lock that guards the registry file and
+// returns the function that releases it.
+func (r *FaultRegistry) lockFile() (func(), error) {
+	lockPath := r.path + ".lock"
+	deadline := time.Now().Add(lockTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		// Windows reports a permission error while another process is
+		// deleting the lock file, so that case is retried as well.
+		if !os.IsExist(err) && !os.IsPermission(err) {
+			return nil, fmt.Errorf("registry: failed to create lock file: %w", err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > lockStaleAfter {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("registry: timed out waiting for lock file %s: %w", lockPath, err)
+		}
+		time.Sleep(lockRetryInterval)
+	}
+}
+
+// update applies mutate to the current on-disk records and commits the result.
 //
-// persistMu serializes the whole write-temp/fsync/rename sequence across
-// concurrent callers (see the FaultRegistry.persistMu doc comment): without
-// it, two concurrent persist() calls racing on the same temp file path could
-// let one call's rename win with a snapshot that is missing the other
-// call's already-committed in-memory record.
-func (r *FaultRegistry) persist() error {
-	r.persistMu.Lock()
-	defer r.persistMu.Unlock()
+// The records are re-read from disk under the lock because several entropy
+// processes share the file: writing back this process's own snapshot would
+// drop faults another process recorded in the meantime.
+func (r *FaultRegistry) update(mutate func(map[string]*FaultRecord) error) error {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+
+	unlock, err := r.lockFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	records := r.readRecords()
+	if err := mutate(records); err != nil {
+		return err
+	}
+	if err := r.persist(records); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	r.records = records
+	r.mu.Unlock()
+	return nil
+}
+
+// readRecords loads the records from disk, falling back to a copy of the
+// in-memory state when the file is missing or unreadable.
+func (r *FaultRegistry) readRecords() map[string]*FaultRecord {
+	records := make(map[string]*FaultRecord)
+
+	var f registryFile
+	data, err := os.ReadFile(r.path)
+	if err == nil {
+		err = json.Unmarshal(data, &f)
+	}
+	if err == nil {
+		for _, rec := range f.Records {
+			records[rec.ID] = rec
+		}
+		return records
+	}
 
 	r.mu.RLock()
-	records := make([]*FaultRecord, 0, len(r.records))
-	for _, rec := range r.records {
+	defer r.mu.RUnlock()
+	for id, rec := range r.records {
 		cp := *rec
-		records = append(records, &cp)
+		records[id] = &cp
 	}
-	r.mu.RUnlock()
+	return records
+}
+
+// persist writes records to disk atomically using the write-temp → fsync →
+// rename pattern, so the registry file is never left partially written after
+// a crash. Callers must hold the lock file.
+func (r *FaultRegistry) persist(recordsByID map[string]*FaultRecord) error {
+	records := make([]*FaultRecord, 0, len(recordsByID))
+	for _, rec := range recordsByID {
+		records = append(records, rec)
+	}
 
 	f := registryFile{
 		Version: registryVersion,

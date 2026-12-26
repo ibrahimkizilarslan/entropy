@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"sync"
@@ -121,7 +123,9 @@ func (m *NetworkChaosManager) applyRule(ctx context.Context, runtime ContainerRu
 	m.mu.Unlock()
 
 	if hadExisting {
-		_ = m.execTc(ctx, existingRT, name, []string{"qdisc", "del", "dev", m.netIface, "root"})
+		if err := m.removeRule(ctx, existingRT, name); err != nil {
+			return err // the old rule is still active, so keep its record open
+		}
 		if reg != nil && hadPrevRecord {
 			_ = reg.MarkReverted(prevRecordID)
 			m.mu.Lock()
@@ -151,15 +155,24 @@ func (m *NetworkChaosManager) applyRule(ctx context.Context, runtime ContainerRu
 			ExpiresAt: expiresAt,
 			Params:    params,
 		})
-		if err == nil {
-			m.mu.Lock()
-			m.activeRecordIDs[name] = recordID
-			m.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("refusing to inject: the fault could not be recorded: %w", err)
 		}
+		m.mu.Lock()
+		m.activeRecordIDs[name] = recordID
+		m.mu.Unlock()
 	}
 
 	addArgs := append([]string{"qdisc", "add", "dev", m.netIface, "root"}, tcArgs...)
 	if err := m.execTc(ctx, runtime, name, addArgs); err != nil {
+		if ctx.Err() != nil {
+			// Interrupted: tc may still run inside the container. Keep the
+			// target tracked so that the rollback removes the rule.
+			m.mu.Lock()
+			m.active[name] = runtime
+			m.mu.Unlock()
+			return fmt.Errorf("network chaos injection interrupted for '%s': %w", name, err)
+		}
 		// Injection failed — mark the registry record as reverted (cleanup)
 		if reg != nil && recordID != "" {
 			_ = reg.MarkReverted(recordID)
@@ -177,7 +190,10 @@ func (m *NetworkChaosManager) applyRule(ctx context.Context, runtime ContainerRu
 	if duration != nil && *duration > 0 {
 		clearName := name
 		timer := time.AfterFunc(time.Duration(*duration)*time.Second, func() {
-			m.Clear(clearName)
+			if err := m.Clear(context.Background(), clearName); err != nil {
+				slog.Error("could not remove network rule; run 'entropy cleanup'",
+					slog.String("target", clearName), slog.String("error", err.Error()))
+			}
 		})
 		m.mu.Lock()
 		m.timers[name] = timer
@@ -209,9 +225,26 @@ func (m *NetworkChaosManager) InjectLoss(ctx context.Context, runtime ContainerR
 	return m.applyRule(ctx, runtime, name, registry.FaultTypeNetworkLoss, params, tcArgs, duration)
 }
 
+// removeRule deletes the tc rule of a container. A rule that is already gone,
+// together with its container or network namespace, counts as removed.
+func (m *NetworkChaosManager) removeRule(ctx context.Context, runtime ContainerRuntime, name string) error {
+	exitCode, err := runtime.ExecCommand(ctx, name, []string{"tc", "qdisc", "del", "dev", m.netIface, "root"})
+	if errors.Is(err, registry.ErrTargetGone) || errors.Is(err, registry.ErrTargetNotRunning) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not remove the network rule of '%s': %w", name, err)
+	}
+	if exitCode != 0 && exitCode != 2 { // 2: no such rule
+		return fmt.Errorf("could not remove the network rule of '%s': tc returned exit code %d", name, exitCode)
+	}
+	return nil
+}
+
 // Clear removes active network chaos rules from a specific container.
-// Concurrent Clear/applyRule calls for other targets are unaffected.
-func (m *NetworkChaosManager) Clear(name string) {
+// Concurrent Clear/applyRule calls for other targets are unaffected. If the
+// rule cannot be removed, the fault stays tracked and stays in the registry.
+func (m *NetworkChaosManager) Clear(ctx context.Context, name string) error {
 	targetLock := m.lockFor(name)
 	targetLock.Lock()
 	defer targetLock.Unlock()
@@ -227,29 +260,26 @@ func (m *NetworkChaosManager) Clear(name string) {
 	m.mu.Unlock()
 
 	if exists {
-		_ = m.execTc(context.Background(), runtime, name, []string{"qdisc", "del", "dev", m.netIface, "root"})
-		m.mu.Lock()
-		delete(m.active, name)
-		m.mu.Unlock()
+		if err := m.removeRule(ctx, runtime, name); err != nil {
+			return err
+		}
 	}
 
-	if reg != nil {
-		m.mu.Lock()
-		id, ok := m.activeRecordIDs[name]
-		if ok {
-			delete(m.activeRecordIDs, name)
-		}
-		m.mu.Unlock()
-		if ok {
-			_ = reg.MarkReverted(id)
-		}
+	m.mu.Lock()
+	delete(m.active, name)
+	id, recorded := m.activeRecordIDs[name]
+	delete(m.activeRecordIDs, name)
+	m.mu.Unlock()
+	if reg != nil && recorded {
+		_ = reg.MarkReverted(id)
 	}
+	return nil
 }
 
 // ClearAll removes all active network chaos rules across all containers.
-// Each target is cleared concurrently via Clear, so a slow revert for one
-// container does not delay reverting the others.
-func (m *NetworkChaosManager) ClearAll() {
+// Targets are cleared concurrently, so a slow revert for one container does
+// not delay reverting the others.
+func (m *NetworkChaosManager) ClearAll(ctx context.Context) error {
 	m.mu.Lock()
 	names := make(map[string]struct{}, len(m.active))
 	for name := range m.active {
@@ -260,13 +290,7 @@ func (m *NetworkChaosManager) ClearAll() {
 	}
 	m.mu.Unlock()
 
-	var wg sync.WaitGroup
-	for name := range names {
-		wg.Add(1)
-		go func(n string) {
-			defer wg.Done()
-			m.Clear(n)
-		}(name)
-	}
-	wg.Wait()
+	return forEachConcurrently(names, func(name string, _ struct{}) error {
+		return m.Clear(ctx, name)
+	})
 }

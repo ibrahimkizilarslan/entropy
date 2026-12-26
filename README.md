@@ -35,9 +35,9 @@ Written entirely in **Go** as a high-performance, single-binary distribution, En
 - **Topology Visualization:** Map your system's architecture and analyze the potential blast radius of failures with `entropy topology`.
 - **Hypothesis-Driven Scenarios:** Define deterministic chaos experiments using a declarative YAML DSL. Execute actions, wait for state propagation, and probe APIs.
 - **Multi-Protocol Probes:** Don't just ping HTTP endpoints. Verify infrastructure health using **TCP socket checks** and **Docker/K8s Exec probes** to run safe diagnostic commands inside containers, protected by a read-only command allowlist.
-- **Graceful Rollback:** Safety first. If you abort an experiment with `Ctrl+C`, Entropy intercepts the signal and automatically reverts all injected chaos (unpauses containers, removes ephemeral containers) leaving your system pristine — and the daemon's random-chaos loop stays responsive to `Ctrl+C` even mid-injection.
+- **Rollback on Every Exit:** A run reverts its faults when the scenario succeeds, when a probe fails, and on `Ctrl+C`; the daemon does so on `entropy stop`. Stopped containers are started, paused ones unpaused, network rules removed, and CPU and memory limits set back to their original values.
 - **Network Degradation:** Inject precise network latency, packet loss, and jitter using Linux `tc` and `netem`.
-- **Crash-Safe by Design:** A persistent, atomic fault registry means the engine can crash, get OOM-killed, or be forcefully restarted without leaving orphaned chaos behind.
+- **Crash Recovery:** Every fault is written to a persistent registry before it is applied. If Entropy itself is killed, the next run on the same target or `entropy cleanup` reverts what was left behind.
 
 ## Security by Default
 
@@ -66,7 +66,9 @@ See [SECURITY.md](SECURITY.md) for the full policy and [CHANGELOG.md](CHANGELOG.
 
 **Key Architectural Advancements:**
 - **Persistent Fault Registry (Atomic State File):** Entropy maintains a durable, atomic record of all active chaos injections (stored locally at `~/.entropy/registry.json`). Every write is a full state snapshot committed via the write-temp → fsync → rename pattern (plus a parent-directory fsync for rename durability), never a partial or corrupt file, even if the process is killed mid-write.
-- **Auto-Recovery on Boot:** If the `entropy` daemon process is OOM-killed, forcefully terminated (`kill -9`), or unexpectedly restarted, it will read the fault registry upon booting, discover orphaned chaos rules on the cluster/docker engine, and automatically revert them before starting a new session.
+- **Auto-Recovery on Boot:** If the `entropy` process is OOM-killed or forcefully terminated (`kill -9`), the next `entropy start` or `entropy scenario run` reads the registry, finds the faults left on its own targets, and reverts them first. `entropy cleanup` reverts all recorded faults right away.
+- **Shared by All Commands:** The daemon, scenarios, `inject` and `cleanup` use the same registry file, protected by a lock file. Faults of an Entropy process that is still running are not treated as leftovers.
+- **Tested Against Real Docker:** [`tests/integration`](tests/integration/rollback_test.go) checks every fault on every exit path by comparing the container before and after. The Kubernetes runtime implements the same interface but is not covered by these tests yet.
 - **Background Expiry Watcher:** A background garbage collector continuously monitors for any chaos injections that failed to revert due to goroutine scheduling issues or system hangs, providing an extra layer of safety.
 - **Unified Local State:** We unified state tracking for BOTH Docker and Kubernetes targets via the same local registry file. This keeps Entropy dependency-free and avoids the need for cluster-admin privileges (no CRDs required).
 - **Per-Target Concurrency:** Network and resource chaos injection/revert use per-target locking — a slow operation on one container (a stalled Docker exec, a hung Kubernetes SPDY stream) no longer blocks injection or revert on every other container.
@@ -254,6 +256,12 @@ Run it with automatic demo environment lifecycle:
 
 ```bash
 ./scripts/e2e-smoke.sh --with-demo-compose
+```
+
+Run the rollback tests against your local Docker daemon:
+
+```bash
+go test -tags integration ./tests/integration
 ```
 
 ---

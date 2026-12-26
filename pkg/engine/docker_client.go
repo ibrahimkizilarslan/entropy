@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
 )
 
+const dockerRuntimeName = "docker"
+
 // DockerClient implements the ContainerRuntime interface for Docker.
 
 type DockerClient struct {
@@ -25,6 +28,7 @@ type DockerClient struct {
 	allowedTargets  map[string]bool
 	networkManager  *NetworkChaosManager
 	resourceManager *ResourceChaosManager
+	lifecycle       *LifecycleChaosManager
 
 	idCache   map[string]cachedEntry
 	idCacheMu sync.RWMutex
@@ -53,13 +57,15 @@ func tryConnectWithOpts(allowedTargets []string, opt client.Opt) (*DockerClient,
 		}
 	}
 
-	return &DockerClient{
-		cli:             cli,
-		allowedTargets:  allowed,
-		networkManager:  NewNetworkChaosManager(),
-		resourceManager: NewResourceChaosManager(),
-		idCache:         make(map[string]cachedEntry),
-	}, nil
+	d := &DockerClient{
+		cli:            cli,
+		allowedTargets: allowed,
+		networkManager: NewNetworkChaosManager(),
+		idCache:        make(map[string]cachedEntry),
+	}
+	d.resourceManager = NewResourceChaosManager(d, dockerRuntimeName)
+	d.lifecycle = NewLifecycleChaosManager(d.bringBack)
+	return d, nil
 }
 
 // SetRegistry wires the persistent fault registry into the chaos managers.
@@ -67,6 +73,7 @@ func tryConnectWithOpts(allowedTargets []string, opt client.Opt) (*DockerClient,
 func (d *DockerClient) SetRegistry(r *registry.FaultRegistry) {
 	d.networkManager.SetRegistry(r)
 	d.resourceManager.SetRegistry(r)
+	d.lifecycle.SetRegistry(r)
 }
 
 func NewDockerClient(allowedTargets []string) (*DockerClient, error) {
@@ -193,7 +200,7 @@ func (d *DockerClient) getContainerID(ctx context.Context, name string) (string,
 			return c.ID, nil
 		}
 	}
-	return "", fmt.Errorf("container not found: %s", name)
+	return "", fmt.Errorf("container not found: %s: %w", name, registry.ErrTargetGone)
 }
 
 func (d *DockerClient) cacheID(name, id string) {
@@ -269,6 +276,15 @@ func (d *DockerClient) StopContainer(ctx context.Context, name string, timeout i
 		return nil, err
 	}
 
+	// Stopping a container that is already down would prove nothing, and the
+	// rollback would start something that was not running before the run.
+	if err := d.requireRunning(ctx, id, name); err != nil {
+		return nil, err
+	}
+	if err := d.lifecycle.Begin(dockerRuntimeName, name, registry.FaultTypeStop); err != nil {
+		return nil, err
+	}
+
 	t := timeout
 	err = d.cli.ContainerStop(ctx, id, container.StopOptions{Timeout: &t})
 	if err != nil {
@@ -292,6 +308,7 @@ func (d *DockerClient) RestartContainer(ctx context.Context, name string, timeou
 	if err != nil {
 		return nil, fmt.Errorf("failed to restart container %s: %w", name, err)
 	}
+	d.lifecycle.Resolve(dockerRuntimeName, name)
 
 	return d.getContainerInfo(ctx, id)
 }
@@ -302,6 +319,13 @@ func (d *DockerClient) PauseContainer(ctx context.Context, name string) (*Contai
 	}
 	id, err := d.getContainerID(ctx, name)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := d.requireRunning(ctx, id, name); err != nil {
+		return nil, err
+	}
+	if err := d.lifecycle.Begin(dockerRuntimeName, name, registry.FaultTypePause); err != nil {
 		return nil, err
 	}
 
@@ -326,6 +350,7 @@ func (d *DockerClient) UnpauseContainer(ctx context.Context, name string) (*Cont
 	if err != nil {
 		return nil, fmt.Errorf("failed to unpause container %s: %w", name, err)
 	}
+	d.lifecycle.Resolve(dockerRuntimeName, name)
 
 	return d.getContainerInfo(ctx, id)
 }
@@ -355,26 +380,180 @@ func (d *DockerClient) GetContainerPID(ctx context.Context, name string) (int, e
 	return c.State.Pid, nil
 }
 
-func (d *DockerClient) UpdateContainerResources(ctx context.Context, name string, cpuQuota int64, cpuPeriod int64, memLimit int64) (*ContainerInfo, error) {
+// requireRunning returns an error unless the container is running and not paused.
+func (d *DockerClient) requireRunning(ctx context.Context, id, name string) error {
+	c, err := d.cli.ContainerInspect(ctx, id)
+	if err != nil {
+		return fmt.Errorf("failed to inspect container %s: %w", name, err)
+	}
+	if !c.State.Running || c.State.Paused {
+		return fmt.Errorf("container %s is %s, not running", name, c.State.Status)
+	}
+	return nil
+}
+
+// describeState adds registry.ErrTargetGone or registry.ErrTargetNotRunning to
+// err when the container was removed or has no running process.
+func (d *DockerClient) describeState(ctx context.Context, id string, err error) error {
+	c, inspectErr := d.cli.ContainerInspect(ctx, id)
+	switch {
+	case client.IsErrNotFound(inspectErr):
+		return errors.Join(err, registry.ErrTargetGone)
+	case inspectErr == nil && !c.State.Running:
+		return errors.Join(err, registry.ErrTargetNotRunning)
+	default:
+		return err
+	}
+}
+
+// bringBack returns a container that was stopped or paused to the running state.
+func (d *DockerClient) bringBack(ctx context.Context, rec registry.FaultRecord) error {
+	id, err := d.getContainerID(ctx, rec.Target)
+	if err != nil {
+		return err
+	}
+	c, err := d.cli.ContainerInspect(ctx, id)
+	if err != nil {
+		return d.describeState(ctx, id, err)
+	}
+
+	if rec.FaultType == registry.FaultTypePause {
+		if !c.State.Paused {
+			return nil
+		}
+		return d.cli.ContainerUnpause(ctx, id)
+	}
+
+	// Somebody already started it again after the fault.
+	startedAt, err := time.Parse(time.RFC3339Nano, c.State.StartedAt)
+	if err == nil && c.State.Running && startedAt.After(rec.InjectedAt) {
+		return nil
+	}
+
+	// Restart rather than start: if the stop request was interrupted, the
+	// container can still be on its way down, and a start would do nothing.
+	t := 10
+	return d.cli.ContainerRestart(ctx, id, container.StopOptions{Timeout: &t})
+}
+
+// RevertLifecycle brings back a target that was stopped or paused, possibly
+// by an earlier entropy process. Satisfies registry.Reverter.
+func (d *DockerClient) RevertLifecycle(ctx context.Context, rec registry.FaultRecord) error {
+	if err := d.assertAllowed(rec.Target); err != nil {
+		return err
+	}
+	if err := d.bringBack(ctx, rec); err != nil {
+		return err
+	}
+	d.lifecycle.Resolve(dockerRuntimeName, rec.Target)
+	return nil
+}
+
+func (d *DockerClient) readLimits(ctx context.Context, name string) (TargetLimits, error) {
+	id, err := d.getContainerID(ctx, name)
+	if err != nil {
+		return TargetLimits{}, err
+	}
+	c, err := d.cli.ContainerInspect(ctx, id)
+	if err != nil {
+		return TargetLimits{}, fmt.Errorf("failed to inspect container %s: %w", name, err)
+	}
+	r := c.HostConfig.Resources
+	return TargetLimits{
+		NanoCPUs:   r.NanoCPUs,
+		CPUQuota:   r.CPUQuota,
+		CPUPeriod:  r.CPUPeriod,
+		Memory:     r.Memory,
+		MemorySwap: r.MemorySwap,
+	}, nil
+}
+
+func (d *DockerClient) updateLimits(ctx context.Context, name string, res container.Resources) error {
+	id, err := d.getContainerID(ctx, name)
+	if err != nil {
+		return err
+	}
+	if _, err := d.cli.ContainerUpdate(ctx, id, container.UpdateConfig{Resources: res}); err != nil {
+		return fmt.Errorf("failed to update resources for container %s: %w", name, d.describeState(ctx, id, err))
+	}
+	return nil
+}
+
+const defaultCPUPeriod = 100000 // µs, the kernel default
+
+// restoreLimits puts the original limits back.
+//
+// In Docker's update API zero means "leave this field alone", not "no limit",
+// so an unlimited CPU quota has to be requested explicitly as -1. For memory
+// Docker offers no such value: a limit that was added later cannot be removed
+// again. An originally unlimited container therefore gets the total memory of
+// the host as its limit, which has the same effect.
+func (d *DockerClient) restoreLimits(ctx context.Context, name string, faultType registry.FaultType, orig TargetLimits) error {
+	var res container.Resources
+	if faultType == registry.FaultTypeCPULimit {
+		switch {
+		case orig.NanoCPUs > 0:
+			res.NanoCPUs = orig.NanoCPUs
+		case orig.CPUQuota > 0:
+			res.CPUQuota = orig.CPUQuota
+			res.CPUPeriod = orig.CPUPeriod
+			if res.CPUPeriod == 0 {
+				res.CPUPeriod = defaultCPUPeriod
+			}
+		default:
+			res.CPUQuota = -1
+		}
+		return d.updateLimits(ctx, name, res)
+	}
+
+	res.Memory, res.MemorySwap = orig.Memory, orig.MemorySwap
+	if res.Memory <= 0 || res.MemorySwap <= 0 {
+		info, err := d.cli.Info(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to read the memory size of the Docker host: %w", err)
+		}
+		if res.Memory <= 0 {
+			res.Memory = info.MemTotal
+		}
+		res.MemorySwap = res.Memory + info.MemTotal
+	}
+	return d.updateLimits(ctx, name, res)
+}
+
+// LimitCPU restricts the container to the given number of CPUs.
+func (d *DockerClient) LimitCPU(ctx context.Context, name string, cpus float64, duration *int) (*ContainerInfo, error) {
+	return d.limit(ctx, name, registry.FaultTypeCPULimit, duration, func(orig TargetLimits) container.Resources {
+		// Docker refuses a CPU quota on a container that was created with
+		// --cpus (`cpus:` in Compose), so use the same field as the container.
+		if orig.NanoCPUs > 0 {
+			return container.Resources{NanoCPUs: int64(cpus * 1e9)}
+		}
+		return container.Resources{CPUQuota: int64(cpus * defaultCPUPeriod), CPUPeriod: defaultCPUPeriod}
+	})
+}
+
+// LimitMemory restricts the memory of the container. The swap limit is set to
+// the same value, so the container cannot escape the limit by swapping.
+func (d *DockerClient) LimitMemory(ctx context.Context, name string, bytes int64, duration *int) (*ContainerInfo, error) {
+	return d.limit(ctx, name, registry.FaultTypeMemoryLimit, duration, func(TargetLimits) container.Resources {
+		return container.Resources{Memory: bytes, MemorySwap: bytes}
+	})
+}
+
+func (d *DockerClient) limit(ctx context.Context, name string, faultType registry.FaultType, duration *int, resources func(orig TargetLimits) container.Resources) (*ContainerInfo, error) {
 	if err := d.assertAllowed(name); err != nil {
+		return nil, err
+	}
+	err := d.resourceManager.Apply(ctx, name, faultType, duration, func(orig TargetLimits) error {
+		return d.updateLimits(ctx, name, resources(orig))
+	})
+	if err != nil {
 		return nil, err
 	}
 	id, err := d.getContainerID(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-
-	res := container.Resources{
-		CPUQuota:  cpuQuota,
-		CPUPeriod: cpuPeriod,
-		Memory:    memLimit,
-	}
-
-	_, err = d.cli.ContainerUpdate(ctx, id, container.UpdateConfig{Resources: res})
-	if err != nil {
-		return nil, fmt.Errorf("failed to update resources for container %s: %w", name, err)
-	}
-
 	return d.getContainerInfo(ctx, id)
 }
 
@@ -395,7 +574,7 @@ func (d *DockerClient) ExecCommand(ctx context.Context, name string, cmd []strin
 
 	resp, err := d.cli.ContainerExecCreate(ctx, id, execConfig)
 	if err != nil {
-		return -1, fmt.Errorf("failed to create exec in container %s: %w", name, err)
+		return -1, fmt.Errorf("failed to create exec in container %s: %w", name, d.describeState(ctx, id, err))
 	}
 
 	err = d.cli.ContainerExecStart(ctx, resp.ID, types.ExecStartCheck{})
@@ -406,7 +585,7 @@ func (d *DockerClient) ExecCommand(ctx context.Context, name string, cmd []strin
 	// Poll until the exec command finishes, respecting context cancellation
 	// using exponential backoff to reduce CPU usage
 	delay := 50 * time.Millisecond
-	for i := 0; i < 50; i++ { 
+	for i := 0; i < 50; i++ {
 		select {
 		case <-ctx.Done():
 			return -1, fmt.Errorf("exec cancelled in container %s: %w", name, ctx.Err())
@@ -420,7 +599,7 @@ func (d *DockerClient) ExecCommand(ctx context.Context, name string, cmd []strin
 			return inspectResp.ExitCode, nil
 		}
 		time.Sleep(delay)
-		if delay < 500 * time.Millisecond {
+		if delay < 500*time.Millisecond {
 			delay *= 2
 		}
 	}
@@ -442,19 +621,21 @@ func (d *DockerClient) InjectNetworkLoss(ctx context.Context, target string, los
 	return d.networkManager.InjectLoss(ctx, d, target, lossPercent, duration)
 }
 
-func (d *DockerClient) ScheduleResourceRestore(ctx context.Context, target string, faultType registry.FaultType, duration int, cpuQuota, cpuPeriod, memLimit int64) {
-	d.resourceManager.ScheduleRestore(d, target, faultType, duration, cpuQuota, cpuPeriod, memLimit)
+// RevertResources restores the limits stored in the record. Satisfies registry.Reverter.
+func (d *DockerClient) RevertResources(ctx context.Context, rec registry.FaultRecord) error {
+	if err := d.assertAllowed(rec.Target); err != nil {
+		return err
+	}
+	return d.restoreLimits(ctx, rec.Target, rec.FaultType, limitsFromParams(rec.Params))
 }
 
-// RevertResources resets all resource limits to unlimited. Satisfies registry.Reverter.
-func (d *DockerClient) RevertResources(ctx context.Context, target string) error {
-	_, err := d.UpdateContainerResources(ctx, target, 0, 0, 0)
-	return err
-}
-
-func (d *DockerClient) CleanupAll(ctx context.Context) {
-	d.networkManager.ClearAll()
-	d.resourceManager.ClearAll()
+func (d *DockerClient) CleanupAll(ctx context.Context) error {
+	// Containers have to be running again before tc can be executed in them.
+	return errors.Join(
+		d.lifecycle.ClearAll(ctx),
+		d.networkManager.ClearAll(ctx),
+		d.resourceManager.ClearAll(ctx),
+	)
 }
 
 func (d *DockerClient) Close() {

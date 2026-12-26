@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -327,20 +328,27 @@ func TestIsExpired_Past(t *testing.T) {
 type mockReverter struct {
 	execCalls   []string // captures ExecCommand target calls
 	revertCalls []string // captures RevertResources target calls
+	order       []string // captures all calls in order
 	execErr     error
 	revertErr   error
 }
 
 func (m *mockReverter) ExecCommand(_ context.Context, target string, _ []string) (int, error) {
 	m.execCalls = append(m.execCalls, target)
+	m.order = append(m.order, "exec "+target)
 	if m.execErr != nil {
 		return 1, m.execErr
 	}
 	return 0, nil
 }
 
-func (m *mockReverter) RevertResources(_ context.Context, target string) error {
-	m.revertCalls = append(m.revertCalls, target)
+func (m *mockReverter) RevertResources(_ context.Context, rec FaultRecord) error {
+	m.revertCalls = append(m.revertCalls, rec.Target)
+	return m.revertErr
+}
+
+func (m *mockReverter) RevertLifecycle(_ context.Context, rec FaultRecord) error {
+	m.order = append(m.order, "lifecycle "+rec.Target)
 	return m.revertErr
 }
 
@@ -422,5 +430,133 @@ func TestRecoverOrphans_SkipsAlreadyReverted(t *testing.T) {
 
 	if len(results) != 0 {
 		t.Errorf("expected 0 results for already-reverted record, got %d", len(results))
+	}
+	if n := len(reg.ListAll()); n != 0 {
+		t.Errorf("expected closed records to be collected, got %d", n)
+	}
+}
+
+// tc cannot be executed inside a container that is down, so stopped and paused
+// targets have to come back first.
+func TestRecoverOrphans_LifecycleFirst(t *testing.T) {
+	reg, _ := newTempRegistry(t)
+	_, _ = reg.Write(makeRecord("svc-a", FaultTypeNetworkDelay))
+	_, _ = reg.Write(makeRecord("svc-a", FaultTypePause))
+
+	mock := &mockReverter{}
+	reg.RecoverOrphans(context.Background(), "docker", []string{"svc-a"}, false, mock, "eth0")
+
+	want := []string{"lifecycle svc-a", "exec svc-a"}
+	if !slices.Equal(mock.order, want) {
+		t.Errorf("expected %v, got %v", want, mock.order)
+	}
+	if n := len(reg.ListActive()); n != 0 {
+		t.Errorf("expected no open records, got %d", n)
+	}
+}
+
+func TestRecoverOrphans_FailedRevertStaysOpen(t *testing.T) {
+	reg, _ := newTempRegistry(t)
+	_, _ = reg.Write(makeRecord("svc-a", FaultTypeStop))
+
+	mock := &mockReverter{revertErr: fmt.Errorf("daemon unavailable")}
+	results := reg.RecoverOrphans(context.Background(), "docker", nil, true, mock, "eth0")
+	if len(results) != 1 || results[0].Err == nil {
+		t.Errorf("expected one failed result, got %+v", results)
+	}
+	if n := len(reg.ListActive()); n != 1 {
+		t.Errorf("expected the record to stay open, got %d", n)
+	}
+
+	mock.revertErr = fmt.Errorf("inspect: %w", ErrTargetGone)
+	results = reg.RecoverOrphans(context.Background(), "docker", nil, true, mock, "eth0")
+	if len(results) != 1 || !results[0].Reverted {
+		t.Errorf("a removed target counts as reverted, got %+v", results)
+	}
+}
+
+func TestRecoverOrphans_SkipsFaultsOfLiveProcess(t *testing.T) {
+	reg, _ := newTempRegistry(t)
+	rec := makeRecord("svc-a", FaultTypeStop)
+	rec.OwnerPID = os.Getppid() // some other process that is alive
+	_, _ = reg.Write(rec)
+
+	mock := &mockReverter{}
+	if res := reg.RecoverOrphans(context.Background(), "docker", []string{"svc-a"}, false, mock, "eth0"); len(res) != 0 {
+		t.Errorf("a fault of a live process is not an orphan, got %+v", res)
+	}
+	if res := reg.RecoverOrphans(context.Background(), "docker", nil, true, mock, "eth0"); len(res) != 1 {
+		t.Errorf("an explicit cleanup must revert it anyway, got %+v", res)
+	}
+}
+
+// --- Several processes sharing one file ---
+
+// Two FaultRegistry values on the same path behave like two processes: neither
+// sees the in-memory state of the other.
+func TestSharedFile_ConcurrentProcessesDoNotLoseRecords(t *testing.T) {
+	_, path := newTempRegistry(t)
+	const processes, writes = 4, 10
+
+	var wg sync.WaitGroup
+	for p := 0; p < processes; p++ {
+		reg, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < writes; i++ {
+				if _, err := reg.Write(makeRecord(fmt.Sprintf("svc-%d-%d", p, i), FaultTypeStop)); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(reg.ListActive()); n != processes*writes {
+		t.Errorf("expected %d records, got %d", processes*writes, n)
+	}
+}
+
+func TestSharedFile_RecordRevertedElsewhere(t *testing.T) {
+	a, path := newTempRegistry(t)
+	id, err := a.Write(makeRecord("svc-a", FaultTypeStop))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MarkReverted(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.GarbageCollect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.MarkReverted(id); err != nil {
+		t.Errorf("a record that was already collected elsewhere is not an error: %v", err)
+	}
+}
+
+func TestLockFile_StaleLockIsRemoved(t *testing.T) {
+	reg, path := newTempRegistry(t)
+	lock := path + ".lock"
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(lock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Write(makeRecord("svc-a", FaultTypeStop)); err != nil {
+		t.Errorf("a lock left by a dead process must not block writes: %v", err)
 	}
 }

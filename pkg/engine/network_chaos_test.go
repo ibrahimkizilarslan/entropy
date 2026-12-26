@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
 )
 
 func TestValidateContainerName(t *testing.T) {
@@ -54,7 +57,9 @@ func TestNewNetworkChaosManager(t *testing.T) {
 func TestNetworkChaosManager_ClearAll_Empty(t *testing.T) {
 	m := NewNetworkChaosManager()
 	// Should not panic on empty manager
-	m.ClearAll()
+	if err := m.ClearAll(context.Background()); err != nil {
+		t.Errorf("ClearAll failed: %v", err)
+	}
 	if len(m.active) != 0 {
 		t.Error("active should be empty after ClearAll")
 	}
@@ -150,7 +155,9 @@ func TestNetworkChaosManager_ClearAll_ClearsConcurrently(t *testing.T) {
 	}
 
 	start := time.Now()
-	m.ClearAll()
+	if err := m.ClearAll(context.Background()); err != nil {
+		t.Errorf("ClearAll failed: %v", err)
+	}
 	elapsed := time.Since(start)
 
 	// If clears were serialized, this would take slow+fast time; if
@@ -165,4 +172,80 @@ func TestNetworkChaosManager_ClearAll_ClearsConcurrently(t *testing.T) {
 	if remaining != 0 {
 		t.Errorf("expected no active rules after ClearAll, got %d", remaining)
 	}
+}
+
+// A rule that could not be removed must stay tracked and stay in the registry,
+// so that a later cleanup can still find it.
+func TestNetworkChaosManager_FailedClearKeepsRecord(t *testing.T) {
+	reg := openTestRegistry(t)
+	m := NewNetworkChaosManager()
+	m.SetRegistry(reg)
+	rt := NewMockRuntime()
+	ctx := context.Background()
+
+	if err := m.InjectDelay(ctx, rt, "service-a", 100, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	rt.ExecExit = 1
+	if err := m.ClearAll(ctx); err == nil {
+		t.Error("expected an error when tc fails")
+	}
+	if n := len(reg.ListActive()); n != 1 {
+		t.Fatalf("expected the record to stay open, got %d open records", n)
+	}
+
+	rt.ExecExit = 2 // "no such rule": already clean
+	if err := m.ClearAll(ctx); err != nil {
+		t.Errorf("second attempt failed: %v", err)
+	}
+	if n := len(reg.ListActive()); n != 0 {
+		t.Errorf("expected no open records, got %d", n)
+	}
+}
+
+// Replacing a rule must not close the record of the old rule if that rule
+// could not be removed.
+func TestNetworkChaosManager_FailedReplaceKeepsRecord(t *testing.T) {
+	reg := openTestRegistry(t)
+	m := NewNetworkChaosManager()
+	m.SetRegistry(reg)
+	rt := NewMockRuntime()
+	ctx := context.Background()
+
+	if err := m.InjectDelay(ctx, rt, "service-a", 100, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.ExecExit = 1
+	if err := m.InjectLoss(ctx, rt, "service-a", 10, nil); err == nil {
+		t.Error("expected an error when the old rule cannot be removed")
+	}
+	active := reg.ListActive()
+	if len(active) != 1 || active[0].FaultType != registry.FaultTypeNetworkDelay {
+		t.Errorf("expected the delay record to stay open, got %+v", active)
+	}
+}
+
+// Restarting or removing a container also removes its tc rules.
+func TestNetworkChaosManager_StoppedTargetCountsAsClean(t *testing.T) {
+	for _, gone := range []error{registry.ErrTargetGone, registry.ErrTargetNotRunning} {
+		m := NewNetworkChaosManager()
+		rt := NewMockRuntime()
+		if err := m.InjectDelay(context.Background(), rt, "service-a", 100, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		rt.ExecErr = gone
+		if err := m.ClearAll(context.Background()); err != nil {
+			t.Errorf("%v: expected success, got %v", gone, err)
+		}
+	}
+}
+
+func openTestRegistry(t *testing.T) *registry.FaultRegistry {
+	t.Helper()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.json"))
+	if err != nil {
+		t.Fatalf("failed to open registry: %v", err)
+	}
+	return reg
 }

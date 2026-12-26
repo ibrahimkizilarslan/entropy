@@ -31,7 +31,7 @@ func (r *FaultRegistry) sweepExpired(ctx context.Context, currentRuntime string,
 	var sweepCount int
 
 	for _, rec := range active {
-		if rec.Runtime != currentRuntime {
+		if rec.Runtime != currentRuntime || ownedByOtherProcess(rec) {
 			continue
 		}
 

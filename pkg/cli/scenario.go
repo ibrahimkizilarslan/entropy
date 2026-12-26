@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,21 +46,26 @@ var scenarioRunCmd = &cobra.Command{
 			pterm.Printf("  %s\n", msg)
 		})
 
-		// Always revert injected faults when scenario finishes, regardless of success or failure.
-		// This prevents orphaned chaos faults from persisting after a failed scenario.
-		defer runner.RevertAll()
-
-		// Setup signal trap for graceful rollback
-		sigChan := make(chan os.Signal, 1)
+		// The first Ctrl+C stops the scenario and lets the rollback below run.
+		// The second one gives up; the faults then stay in the registry.
+		var interrupted atomic.Bool
+		sigChan := make(chan os.Signal, 2)
 		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 		go func() {
 			<-sigChan
-			pterm.Warning.Println("\n[!] Received interrupt signal. Aborting scenario...")
-			runner.RevertAll()
+			interrupted.Store(true)
+			pterm.Warning.Println("Interrupted. Stopping the scenario and rolling back... (press Ctrl+C again to skip the rollback)")
+			runner.Cancel()
+			<-sigChan
+			pterm.Error.Println("Rollback skipped. Run 'entropy cleanup' to revert the remaining faults.")
 			os.Exit(130)
 		}()
 
 		result := runner.Run()
+
+		// Roll back before anything else, whatever the result is. Below this
+		// point the process may exit at any time.
+		rollbackErr := runner.RevertAll()
 
 		pterm.Println()
 		if result.Success {
@@ -100,7 +106,14 @@ var scenarioRunCmd = &cobra.Command{
 
 		pterm.Println()
 
-		if !result.Success {
+		if rollbackErr != nil {
+			pterm.Error.Printf("Some faults could not be reverted: %v\n", rollbackErr)
+			pterm.Info.Println("They are still recorded. Run 'entropy cleanup' to try again.")
+		}
+		if interrupted.Load() {
+			os.Exit(130)
+		}
+		if !result.Success || rollbackErr != nil {
 			os.Exit(1)
 		}
 	},

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"errors"
 	"os"
 	"os/signal"
 	"syscall"
@@ -10,6 +11,8 @@ import (
 	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
 	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
 )
+
+const stopRequestPollInterval = 500 * time.Millisecond
 
 // SafetyOverrides holds CLI-flag overrides applied on top of the safety
 // values loaded from the config file. Each field is a pointer so that "flag
@@ -74,6 +77,7 @@ func runDaemonLoop(cfg *config.ChaosConfig, runtimeType, logFormat, configPath, 
 	defer logger.Close()
 
 	myPid := os.Getpid()
+	state.ClearStopRequest() // left over from an earlier daemon
 	startedAt := time.Now().UTC()
 
 	var chaosEngine *engine.ChaosEngine
@@ -119,10 +123,39 @@ func runDaemonLoop(cfg *config.ChaosConfig, runtimeType, logFormat, configPath, 
 		return err
 	}
 
-	<-stop
+	waitForStop(stop, state, myPid)
 	chaosEngine.Stop()
+
+	// The process must not exit before the faults have been reverted. A second
+	// signal gives up; the faults then stay in the registry.
+	var cleanupErr error
+	select {
+	case <-chaosEngine.Done():
+		cleanupErr = chaosEngine.CleanupError()
+	case <-stop:
+		cleanupErr = errors.New("interrupted before all faults were reverted, run 'entropy cleanup'")
+	}
+
+	state.ClearStopRequest()
 	if err := state.Clear(); err != nil {
 		logger.LogError("Failed to clear state file on exit: " + err.Error())
 	}
-	return nil
+	return cleanupErr
+}
+
+// waitForStop blocks until a signal arrives or `entropy stop` leaves a stop
+// request for this process.
+func waitForStop(stop <-chan os.Signal, state *utils.StateManager, pid int) {
+	ticker := time.NewTicker(stopRequestPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if state.StopRequested(pid) {
+				return
+			}
+		}
+	}
 }
