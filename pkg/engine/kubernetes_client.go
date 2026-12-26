@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
 )
+
+const kubernetesRuntimeName = "kubernetes"
 
 // KubernetesClient implements the ContainerRuntime interface for Kubernetes clusters.
 //
@@ -71,14 +74,15 @@ func NewKubernetesClient(allowedTargets []string) (*KubernetesClient, error) {
 		}
 	}
 
-	return &KubernetesClient{
-		clientset:       clientset,
-		config:          config,
-		namespace:       ns,
-		allowedTargets:  allowed,
-		resourceManager: NewResourceChaosManager(),
-		networkManager:  NewNetworkChaosManager(),
-	}, nil
+	k := &KubernetesClient{
+		clientset:      clientset,
+		config:         config,
+		namespace:      ns,
+		allowedTargets: allowed,
+		networkManager: NewNetworkChaosManager(),
+	}
+	k.resourceManager = NewResourceChaosManager(k, kubernetesRuntimeName)
+	return k, nil
 }
 
 // SetRegistry wires the persistent fault registry into the chaos managers.
@@ -322,7 +326,7 @@ func (k *KubernetesClient) injectEphemeralNetshoot(ctx context.Context, pod *cor
 		}
 
 		time.Sleep(delay)
-		if delay < 2 * time.Second {
+		if delay < 2*time.Second {
 			delay *= 2
 		}
 	}
@@ -403,58 +407,80 @@ func (k *KubernetesClient) execInContainer(ctx context.Context, podName string, 
 	return 0, nil
 }
 
-// UpdateContainerResources applies resource limits to the first container of a pod via JSON patch.
-// Note: cpuPeriod is ignored for K8s (uses millicores via cpuQuota/1000).
-// Only memory and CPU limits are patched; requests are left unchanged.
-func (k *KubernetesClient) UpdateContainerResources(ctx context.Context, name string, cpuQuota int64, cpuPeriod int64, memLimit int64) (*ContainerInfo, error) {
-	if err := k.assertAllowed(name); err != nil {
-		return nil, err
+// readLimits returns the limits of the first container of the pod. CPU is
+// reported in NanoCPUs.
+func (k *KubernetesClient) readLimits(ctx context.Context, name string) (TargetLimits, error) {
+	p, err := k.findPod(ctx, name)
+	if err != nil {
+		return TargetLimits{}, err
 	}
+	if len(p.Spec.Containers) == 0 {
+		return TargetLimits{}, fmt.Errorf("pod '%s' has no containers", p.Name)
+	}
+	limits := p.Spec.Containers[0].Resources.Limits
+	return TargetLimits{
+		NanoCPUs: limits.Cpu().MilliValue() * 1e6,
+		Memory:   limits.Memory().Value(),
+	}, nil
+}
+
+// patchLimit sets one limit on the first container of the pod. value is a JSON
+// value; null removes the limit. Requests are left unchanged.
+func (k *KubernetesClient) patchLimit(ctx context.Context, name, resource, value string) (*ContainerInfo, error) {
 	p, err := k.findPod(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-
 	if len(p.Spec.Containers) == 0 {
 		return nil, fmt.Errorf("pod '%s' has no containers to patch", p.Name)
 	}
 
-	// Build a JSON merge patch for resource limits on the first container.
-	// cpuQuota is in microseconds (Docker convention), convert to millicores.
-	// Example: cpuQuota=50000, cpuPeriod=100000 → 500m
-	patches := []string{}
-	if cpuQuota > 0 && cpuPeriod > 0 {
-		milliCPU := (cpuQuota * 1000) / cpuPeriod
-		patches = append(patches, fmt.Sprintf(`"cpu":"%dm"`, milliCPU))
-	} else if cpuQuota == 0 {
-		patches = append(patches, `"cpu":null`)
-	}
-
-	if memLimit > 0 {
-		patches = append(patches, fmt.Sprintf(`"memory":"%d"`, memLimit))
-	} else if memLimit == 0 && cpuQuota == 0 {
-		// Restoring: clear both
-		patches = append(patches, `"memory":null`)
-		patches = append(patches, `"cpu":null`)
-	}
-
-	if len(patches) == 0 {
-		return k.mapPodToContainerInfo(p), nil
-	}
-
-	patchStr := fmt.Sprintf(`{"spec":{"containers":[{"name":"%s","resources":{"limits":{%s}}}]}}`,
-		p.Spec.Containers[0].Name,
-		strings.Join(patches, ","),
-	)
-
+	patch := fmt.Sprintf(`{"spec":{"containers":[{"name":"%s","resources":{"limits":{"%s":%s}}}]}}`,
+		p.Spec.Containers[0].Name, resource, value)
 	_, err = k.clientset.CoreV1().Pods(k.namespace).Patch(
-		ctx, p.Name, types.StrategicMergePatchType, []byte(patchStr), metav1.PatchOptions{},
+		ctx, p.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to patch resources for pod '%s': %w\n  → Note: in-place resource updates require 'InPlacePodVerticalScaling' feature gate enabled on the cluster", p.Name, err)
 	}
-
 	return k.mapPodToContainerInfo(p), nil
+}
+
+func (k *KubernetesClient) restoreLimits(ctx context.Context, name string, faultType registry.FaultType, orig TargetLimits) error {
+	resource, value := "cpu", "null"
+	if faultType == registry.FaultTypeMemoryLimit {
+		resource = "memory"
+		if orig.Memory > 0 {
+			value = fmt.Sprintf(`"%d"`, orig.Memory)
+		}
+	} else if orig.NanoCPUs > 0 {
+		value = fmt.Sprintf(`"%dm"`, orig.NanoCPUs/1e6)
+	}
+	_, err := k.patchLimit(ctx, name, resource, value)
+	return err
+}
+
+func (k *KubernetesClient) limit(ctx context.Context, name string, faultType registry.FaultType, duration *int, resource, value string) (*ContainerInfo, error) {
+	if err := k.assertAllowed(name); err != nil {
+		return nil, err
+	}
+	var info *ContainerInfo
+	err := k.resourceManager.Apply(ctx, name, faultType, duration, func(TargetLimits) error {
+		var err error
+		info, err = k.patchLimit(ctx, name, resource, value)
+		return err
+	})
+	return info, err
+}
+
+// LimitCPU restricts the first container of the pod to the given number of CPUs.
+func (k *KubernetesClient) LimitCPU(ctx context.Context, name string, cpus float64, duration *int) (*ContainerInfo, error) {
+	return k.limit(ctx, name, registry.FaultTypeCPULimit, duration, "cpu", fmt.Sprintf(`"%dm"`, int64(cpus*1000)))
+}
+
+// LimitMemory restricts the memory of the first container of the pod.
+func (k *KubernetesClient) LimitMemory(ctx context.Context, name string, bytes int64, duration *int) (*ContainerInfo, error) {
+	return k.limit(ctx, name, registry.FaultTypeMemoryLimit, duration, "memory", fmt.Sprintf(`"%d"`, bytes))
 }
 
 func (k *KubernetesClient) ExecCommand(ctx context.Context, name string, cmd []string) (int, error) {
@@ -474,19 +500,19 @@ func (k *KubernetesClient) ExecCommand(ctx context.Context, name string, cmd []s
 	return k.execInContainer(ctx, p.Name, containerName, cmd)
 }
 
-func (k *KubernetesClient) ScheduleResourceRestore(ctx context.Context, target string, faultType registry.FaultType, duration int, cpuQuota, cpuPeriod, memLimit int64) {
-	k.resourceManager.ScheduleRestore(k, target, faultType, duration, cpuQuota, cpuPeriod, memLimit)
+// RevertResources restores the limits stored in the record. Satisfies registry.Reverter.
+func (k *KubernetesClient) RevertResources(ctx context.Context, rec registry.FaultRecord) error {
+	return k.restoreLimits(ctx, rec.Target, rec.FaultType, limitsFromParams(rec.Params))
 }
 
-// RevertResources resets all resource limits to unlimited. Satisfies registry.Reverter.
-func (k *KubernetesClient) RevertResources(ctx context.Context, target string) error {
-	_, err := k.UpdateContainerResources(ctx, target, 0, 0, 0)
-	return err
+// RevertLifecycle has nothing to do: the controller that owns a deleted pod
+// recreates it, and pausing is not supported.
+func (k *KubernetesClient) RevertLifecycle(ctx context.Context, rec registry.FaultRecord) error {
+	return nil
 }
 
-func (k *KubernetesClient) CleanupAll(ctx context.Context) {
-	k.networkManager.ClearAll()
-	k.resourceManager.ClearAll()
+func (k *KubernetesClient) CleanupAll(ctx context.Context) error {
+	return errors.Join(k.networkManager.ClearAll(ctx), k.resourceManager.ClearAll(ctx))
 }
 
 func (k *KubernetesClient) Close() {

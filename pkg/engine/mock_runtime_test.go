@@ -43,6 +43,9 @@ type MockRuntime struct {
 	LossErr   error
 	UpdateErr error
 	ListErr   error
+	// RevertErr and CleanupErr make RevertLifecycle and CleanupAll fail.
+	RevertErr  error
+	CleanupErr error
 }
 
 type MockCall struct {
@@ -154,29 +157,43 @@ func (m *MockRuntime) GetContainerPID(ctx context.Context, name string) (int, er
 	return 12345, nil
 }
 
-func (m *MockRuntime) UpdateContainerResources(ctx context.Context, name string, cpuQuota int64, cpuPeriod int64, memLimit int64) (*ContainerInfo, error) {
-	m.record("UpdateContainerResources", name, cpuQuota, cpuPeriod, memLimit)
+func (m *MockRuntime) LimitCPU(ctx context.Context, name string, cpus float64, duration *int) (*ContainerInfo, error) {
+	m.record("LimitCPU", name, cpus, duration)
 	if m.UpdateErr != nil {
 		return nil, m.UpdateErr
 	}
-	info, err := m.getContainer(name)
-	if err != nil {
-		return nil, err
+	return m.getContainer(name)
+}
+
+func (m *MockRuntime) LimitMemory(ctx context.Context, name string, bytes int64, duration *int) (*ContainerInfo, error) {
+	m.record("LimitMemory", name, bytes, duration)
+	if m.UpdateErr != nil {
+		return nil, m.UpdateErr
 	}
-	return info, nil
+	return m.getContainer(name)
 }
 
-func (m *MockRuntime) ScheduleResourceRestore(ctx context.Context, target string, faultType registry.FaultType, duration int, cpuQuota, cpuPeriod, memLimit int64) {
-	m.record("ScheduleResourceRestore", target, faultType, duration)
-}
-
-func (m *MockRuntime) RevertResources(ctx context.Context, target string) error {
-	m.record("RevertResources", target)
+func (m *MockRuntime) RevertResources(ctx context.Context, rec registry.FaultRecord) error {
+	m.record("RevertResources", rec.Target)
 	return nil
 }
 
-func (m *MockRuntime) CleanupAll(ctx context.Context) {
+func (m *MockRuntime) RevertLifecycle(ctx context.Context, rec registry.FaultRecord) error {
+	m.record("RevertLifecycle", rec.Target, rec.FaultType)
+	if m.RevertErr != nil {
+		return m.RevertErr
+	}
+	info, err := m.getContainer(rec.Target)
+	if err != nil {
+		return err
+	}
+	info.Status = "running"
+	return nil
+}
+
+func (m *MockRuntime) CleanupAll(ctx context.Context) error {
 	m.record("CleanupAll")
+	return m.CleanupErr
 }
 
 func (m *MockRuntime) InjectNetworkDelay(ctx context.Context, target string, latencyMs int, jitterMs int, duration *int) error {

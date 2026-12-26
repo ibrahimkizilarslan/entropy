@@ -4,7 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"syscall"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -12,6 +13,7 @@ const (
 	StateDirName  = ".entropy"
 	StateFileName = "state.json"
 	LogFileName   = "engine.log"
+	StopFileName  = "stop-request"
 )
 
 type EventRecord struct {
@@ -104,19 +106,29 @@ func (s *StateManager) Clear() error {
 	return nil
 }
 
+// RequestStop asks the daemon with the given PID to shut down by leaving a
+// file in the state directory. Windows cannot deliver an interrupt to an
+// unrelated process, so this is how `entropy stop` reaches the daemon there.
+func (s *StateManager) RequestStop(pid int) error {
+	if err := s.EnsureDir(); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(s.dir, StopFileName), []byte(strconv.Itoa(pid)), 0600)
+}
+
+// StopRequested reports whether RequestStop was called for the given PID.
+func (s *StateManager) StopRequested(pid int) bool {
+	b, err := os.ReadFile(filepath.Join(s.dir, StopFileName))
+	return err == nil && strings.TrimSpace(string(b)) == strconv.Itoa(pid)
+}
+
+// ClearStopRequest removes a pending stop request, if any.
+func (s *StateManager) ClearStopRequest() {
+	_ = os.Remove(filepath.Join(s.dir, StopFileName))
+}
+
 func (s *StateManager) IsAlive(pid int) bool {
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = proc.Signal(syscall.Signal(0))
-	if err == nil {
-		return true
-	}
-	if err.Error() == "os: process already finished" || err.Error() == "no such process" {
-		return false
-	}
-	return true
+	return IsProcessAlive(pid)
 }
 
 func (s *StateManager) RunningPID() *int {

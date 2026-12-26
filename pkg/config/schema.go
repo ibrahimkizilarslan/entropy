@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	yaml "gopkg.in/yaml.v3"
 )
@@ -141,6 +143,26 @@ type probeStep struct {
 	Probe ProbeSpec `yaml:"probe"`
 }
 
+// parseWait reads a wait duration such as "5", "5s", "1m" or "1m30s" and
+// returns it in seconds.
+func parseWait(value string) (int, error) {
+	raw := strings.ReplaceAll(strings.ToLower(value), " ", "")
+	if _, err := strconv.Atoi(raw); err == nil {
+		raw += "s"
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid wait duration: '%s' (expected format: '5s', '1m30s' or '5')", value)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("wait duration must be non-negative, got '%s'", value)
+	}
+	if d%time.Second != 0 {
+		return 0, fmt.Errorf("wait duration must be a whole number of seconds, got '%s'", value)
+	}
+	return int(d / time.Second), nil
+}
+
 // UnmarshalYAML dispatches on which top-level key (wait/inject/probe) is
 // present in the step mapping, rather than guessing the step type from
 // which fields happen to be non-empty. The old field-sniffing approach
@@ -181,14 +203,11 @@ func (s *ScenarioStep) UnmarshalYAML(value *yaml.Node) error {
 			return fmt.Errorf("wait step must specify a non-empty duration, e.g. 'wait: 5s'")
 		}
 		s.Type = "wait"
-		raw := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(w.Wait)), "s")
-		n, err := fmt.Sscanf(raw, "%d", &s.DurationS)
-		if n == 0 || err != nil {
-			return fmt.Errorf("invalid wait duration: '%s' (expected format: '5s' or '5')", w.Wait)
+		seconds, err := parseWait(w.Wait)
+		if err != nil {
+			return err
 		}
-		if s.DurationS < 0 {
-			return fmt.Errorf("wait duration must be non-negative, got %d", s.DurationS)
-		}
+		s.DurationS = seconds
 		return nil
 
 	case "inject":

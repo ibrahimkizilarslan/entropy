@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -39,6 +40,8 @@ type ChaosEngine struct {
 	stopEvent         chan struct{}
 	cycleCount        int
 	downSet           map[string]bool
+	downRecords       map[string]registry.FaultRecord // how each target in downSet went down
+	injectionCount    int
 	lastEvent         *utils.EventRecord
 	history           []utils.EventRecord
 	lastInjectionTime time.Time
@@ -51,6 +54,11 @@ type ChaosEngine struct {
 	// never races with a cycle that's still injecting/reverting chaos.
 	cycleInFlight atomic.Bool
 	cycleWG       sync.WaitGroup
+
+	// done is closed when runLoop has finished, including its cleanup.
+	// cleanupErr may be read after that.
+	done       chan struct{}
+	cleanupErr error
 }
 
 func NewChaosEngine(cfg *config.ChaosConfig, runtimeType string, onEvent func(utils.EventRecord), logger *utils.ChaosLogger) *ChaosEngine {
@@ -60,6 +68,7 @@ func NewChaosEngine(cfg *config.ChaosConfig, runtimeType string, onEvent func(ut
 		onEvent:     onEvent,
 		logger:      logger,
 		downSet:     make(map[string]bool),
+		downRecords: make(map[string]registry.FaultRecord),
 		stopEvent:   make(chan struct{}),
 	}
 }
@@ -72,12 +81,29 @@ func (e *ChaosEngine) Start() error {
 	}
 	e.running = true
 	e.stopEvent = make(chan struct{})
+	e.done = make(chan struct{})
 	e.mu.Unlock()
 
 	go e.runLoop()
 	return nil
 }
 
+// Done is closed once the engine has stopped and has finished reverting the
+// faults it injected. It must be called after Start.
+func (e *ChaosEngine) Done() <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.done
+}
+
+// CleanupError reports faults that could not be reverted when the engine
+// stopped. It must be called after Done is closed.
+func (e *ChaosEngine) CleanupError() error {
+	return e.cleanupErr
+}
+
+// Stop asks the engine to stop and returns immediately; wait for Done to know
+// that the injected faults have been reverted.
 func (e *ChaosEngine) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -123,6 +149,7 @@ func (e *ChaosEngine) Status() EngineStatus {
 
 func (e *ChaosEngine) runLoop() {
 	var runtime ContainerRuntime
+	defer close(e.done)
 
 	// Prevent silent daemon death: recover from unexpected panics in the background goroutine
 	defer func() {
@@ -145,38 +172,38 @@ func (e *ChaosEngine) runLoop() {
 	if err == nil {
 		runtime = rt
 		defer runtime.Close()
+	} else if e.logger != nil {
+		e.logger.LogError(fmt.Sprintf("failed to connect to %s, nothing will be injected: %v", e.runtimeType, err))
 	}
 
 	// Create a cancellable context tied to the engine's stop signal
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go func() {
+		select {
+		case <-e.stopEvent:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 
 	// Open the persistent fault registry and attach it to the runtime
-	registryPath := os.Getenv("ENTROPY_REGISTRY_PATH")
-	reg, regErr := registry.Open(registryPath)
+	reg, regErr := AttachRegistry(runtime)
 	if regErr != nil {
 		if e.logger != nil {
 			e.logger.LogError(fmt.Sprintf("failed to open fault registry: %v — crash-recovery disabled", regErr))
 		}
 	} else {
-		// Wire registry into the runtime's chaos managers
-		type registryAware interface {
-			SetRegistry(r *registry.FaultRegistry)
-		}
-		if ra, ok := runtime.(registryAware); ok {
-			ra.SetRegistry(reg)
-		}
-
 		// Recover any orphaned chaos from a previous crash before starting fresh
 		if runtime != nil {
 			allowedTargets := e.config.Targets
 			netIface := os.Getenv("ENTROPY_NET_INTERFACE")
-			reg.RecoverOrphans(ctx, e.runtimeType, allowedTargets, false, runtime, netIface)
+			runtimeName := RuntimeName(e.runtimeType)
+			reg.RecoverOrphans(ctx, runtimeName, allowedTargets, false, runtime, netIface)
 			// Start background watcher to sweep expired faults that timers missed
-			reg.StartExpiryWatcher(ctx, e.runtimeType, runtime, netIface, 30*time.Second)
+			reg.StartExpiryWatcher(ctx, runtimeName, runtime, netIface, 30*time.Second)
 		}
 	}
-
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -244,11 +271,16 @@ func (e *ChaosEngine) startCycleAsync(ctx context.Context, runtime ContainerRunt
 func (e *ChaosEngine) cleanup(runtime ContainerRuntime) {
 	e.mu.Lock()
 	cycles := e.cycleCount
-	injections := len(e.history)
+	injections := e.injectionCount
 	e.mu.Unlock()
 
 	if runtime != nil {
-		runtime.CleanupAll(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+		defer cancel()
+		e.cleanupErr = runtime.CleanupAll(ctx)
+		if e.cleanupErr != nil && e.logger != nil {
+			e.logger.LogError(fmt.Sprintf("some faults could not be reverted, run 'entropy cleanup': %v", e.cleanupErr))
+		}
 	}
 
 	if e.logger != nil {
@@ -303,6 +335,10 @@ func (e *ChaosEngine) runCycle(ctx context.Context, runtime ContainerRuntime) {
 			e.mu.Unlock()
 			e.logger.LogMaxDownSkip(downs)
 		}
+		// The limit is reached and the cooldown has passed, so this is the
+		// turn of a target that is down to come back. Without this the engine
+		// would stay blocked at the limit for the rest of the run.
+		e.recoverOne(ctx, runtime)
 		return
 	}
 
@@ -330,6 +366,16 @@ func (e *ChaosEngine) runCycle(ctx context.Context, runtime ContainerRuntime) {
 	if event.ResultStatus != "" && event.Error == "" {
 		if actionSpec.Name == "stop" || actionSpec.Name == "pause" {
 			e.downSet[target] = true
+			faultType := registry.FaultTypeStop
+			if actionSpec.Name == "pause" {
+				faultType = registry.FaultTypePause
+			}
+			e.downRecords[target] = registry.FaultRecord{
+				FaultType:  faultType,
+				Target:     target,
+				Runtime:    RuntimeName(e.runtimeType),
+				InjectedAt: event.Timestamp,
+			}
 		} else if actionSpec.Name == "restart" {
 			// Note: "unpause" is intentionally not checked here — it is not
 			// a valid standalone action (see config.ValidActions /
@@ -338,6 +384,55 @@ func (e *ChaosEngine) runCycle(ctx context.Context, runtime ContainerRuntime) {
 			delete(e.downSet, target)
 		}
 	}
+	e.injectionCount++
+	e.mu.Unlock()
+
+	e.publish(event)
+}
+
+// recoverOne brings one randomly chosen target that is down back to running.
+func (e *ChaosEngine) recoverOne(ctx context.Context, runtime ContainerRuntime) {
+	e.mu.Lock()
+	downs := make([]string, 0, len(e.downSet))
+	for t := range e.downSet {
+		downs = append(downs, t)
+	}
+	if len(downs) == 0 { // max_down is 0
+		e.mu.Unlock()
+		return
+	}
+	target := downs[rand.IntN(len(downs))]
+	rec := e.downRecords[target]
+	e.mu.Unlock()
+
+	event := utils.EventRecord{
+		Timestamp:    time.Now().UTC(),
+		Action:       "recover",
+		Target:       target,
+		DryRun:       e.config.Safety.DryRun,
+		ResultStatus: "running",
+	}
+	if event.DryRun {
+		event.ResultStatus = "(dry-run)"
+	} else if err := runtime.RevertLifecycle(ctx, rec); errors.Is(err, registry.ErrTargetGone) {
+		event.ResultStatus = "removed"
+	} else if err != nil {
+		event.ResultStatus = ""
+		event.Error = err.Error()
+	}
+
+	if event.Error == "" {
+		e.mu.Lock()
+		delete(e.downSet, target)
+		delete(e.downRecords, target)
+		e.mu.Unlock()
+	}
+	e.publish(event)
+}
+
+// publish stores the event in the history, logs it and notifies the listener.
+func (e *ChaosEngine) publish(event utils.EventRecord) {
+	e.mu.Lock()
 	e.lastEvent = &event
 	e.history = append(e.history, event)
 	if len(e.history) > MaxHistorySize {
@@ -351,8 +446,8 @@ func (e *ChaosEngine) runCycle(ctx context.Context, runtime ContainerRuntime) {
 
 	if e.logger != nil {
 		e.logger.LogInjection(utils.InjectionEvent{
-			Action:       actionName,
-			Target:       target,
+			Action:       event.Action,
+			Target:       event.Target,
 			Success:      event.Error == "",
 			ResultStatus: event.ResultStatus,
 			Error:        event.Error,

@@ -3,7 +3,9 @@ package utils
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -40,7 +42,8 @@ func TestStateManager_WriteAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to stat state file: %v", err)
 	}
-	if info.Mode().Perm() != 0600 {
+	// Windows has no POSIX permission bits.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Errorf("Expected file permissions 0600, got %v", info.Mode().Perm())
 	}
 
@@ -173,5 +176,42 @@ func TestStateManager_CorruptJson(t *testing.T) {
 	}
 	if _, ok := err.(*json.SyntaxError); !ok && err.Error() != "invalid character 'i' looking for beginning of object key string" {
 		t.Errorf("Expected JSON syntax error, got %v", err)
+	}
+}
+
+func TestStateManager_StopRequest(t *testing.T) {
+	sm := NewStateManager(t.TempDir())
+	if sm.StopRequested(42) {
+		t.Error("no stop was requested yet")
+	}
+	if err := sm.RequestStop(42); err != nil {
+		t.Fatal(err)
+	}
+	if !sm.StopRequested(42) {
+		t.Error("expected the request to be visible")
+	}
+	if sm.StopRequested(43) {
+		t.Error("the request is meant for another process")
+	}
+	sm.ClearStopRequest()
+	if sm.StopRequested(42) {
+		t.Error("expected the request to be gone")
+	}
+}
+
+func TestIsProcessAlive(t *testing.T) {
+	if !IsProcessAlive(os.Getpid()) {
+		t.Error("the test process is alive")
+	}
+	if IsProcessAlive(0) || IsProcessAlive(-1) {
+		t.Error("0 and -1 are not process IDs")
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if IsProcessAlive(cmd.Process.Pid) {
+		t.Error("a finished process must not be reported as alive")
 	}
 }

@@ -2,9 +2,14 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"sort"
 	"time"
+
+	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
 )
 
 // Reverter is the minimal interface the recovery engine needs to revert chaos.
@@ -15,15 +20,17 @@ type Reverter interface {
 	// Used to issue `tc qdisc del` for network chaos revert.
 	ExecCommand(ctx context.Context, target string, cmd []string) (int, error)
 
-	// RevertResources resets all CPU and memory limits on the target to unlimited.
-	// Used to revert resource chaos injections.
-	RevertResources(ctx context.Context, target string) error
+	// RevertResources puts back the CPU or memory limits stored in the record.
+	RevertResources(ctx context.Context, rec FaultRecord) error
+
+	// RevertLifecycle brings a stopped or paused target back to running.
+	RevertLifecycle(ctx context.Context, rec FaultRecord) error
 }
 
 // RecoveryResult holds the outcome of a single orphan revert attempt.
 type RecoveryResult struct {
-	RecordID string
-	Target   string
+	RecordID  string
+	Target    string
 	FaultType FaultType
 	Reverted  bool
 	Err       error
@@ -46,7 +53,11 @@ func (r *FaultRegistry) RecoverOrphans(ctx context.Context, currentRuntime strin
 
 	active := r.ListActive()
 	if len(active) == 0 {
-		slog.Info("registry: no orphaned faults detected, proceeding normally")
+		slog.Debug("registry: no orphaned faults detected, proceeding normally")
+		// Closed records of earlier runs are not needed any more.
+		if _, err := r.GarbageCollect(); err != nil {
+			slog.Warn("registry: GC failed", slog.String("error", err.Error()))
+		}
 		return nil
 	}
 
@@ -54,11 +65,18 @@ func (r *FaultRegistry) RecoverOrphans(ctx context.Context, currentRuntime strin
 		slog.Int("total_active", len(active)),
 	)
 
+	sortForRevert(active)
+
 	var results []RecoveryResult
 
 	for _, rec := range active {
 		// Only attempt to recover records matching the current runtime
 		if rec.Runtime != currentRuntime {
+			continue
+		}
+
+		// A live entropy process still manages this fault: not an orphan.
+		if !recoverAll && ownedByOtherProcess(rec) {
 			continue
 		}
 
@@ -125,27 +143,53 @@ func (r *FaultRegistry) RecoverOrphans(ctx context.Context, currentRuntime strin
 	return results
 }
 
+// ownedByOtherProcess reports whether another, still running entropy process
+// injected the fault and is therefore going to revert it itself.
+func ownedByOtherProcess(rec FaultRecord) bool {
+	if rec.OwnerPID == 0 || rec.OwnerPID == os.Getpid() {
+		return false
+	}
+	return utils.IsProcessAlive(rec.OwnerPID)
+}
+
+// sortForRevert orders records so that stopped and paused targets come back
+// first: commands cannot be executed inside a container that is down.
+func sortForRevert(records []FaultRecord) {
+	sort.SliceStable(records, func(i, j int) bool {
+		li, lj := records[i].FaultType.IsLifecycle(), records[j].FaultType.IsLifecycle()
+		if li != lj {
+			return li
+		}
+		return records[i].InjectedAt.Before(records[j].InjectedAt)
+	})
+}
+
 // revertFault dispatches the correct revert operation for a given FaultRecord.
 // It uses the network interface from the record params if available, falling back
 // to the provided netIface default.
 func revertFault(ctx context.Context, rec FaultRecord, reverter Reverter, defaultIface string) error {
 	// Use a short timeout for revert operations to avoid blocking boot
-	revertCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	revertCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	var err error
 	switch rec.FaultType {
 	case FaultTypeNetworkDelay, FaultTypeNetworkLoss:
-		return revertNetworkFault(revertCtx, rec, reverter, defaultIface)
-
-	case FaultTypeCPULimit:
-		return revertCPUFault(revertCtx, rec, reverter)
-
-	case FaultTypeMemoryLimit:
-		return revertMemoryFault(revertCtx, rec, reverter)
-
+		err = revertNetworkFault(revertCtx, rec, reverter, defaultIface)
+		if errors.Is(err, ErrTargetNotRunning) {
+			return nil // the rule disappeared together with the network namespace
+		}
+	case FaultTypeCPULimit, FaultTypeMemoryLimit:
+		err = reverter.RevertResources(revertCtx, rec)
+	case FaultTypeStop, FaultTypePause:
+		err = reverter.RevertLifecycle(revertCtx, rec)
 	default:
 		return fmt.Errorf("unknown fault type %q — cannot revert", rec.FaultType)
 	}
+	if errors.Is(err, ErrTargetGone) {
+		return nil
+	}
+	return err
 }
 
 func revertNetworkFault(ctx context.Context, rec FaultRecord, reverter Reverter, defaultIface string) error {
@@ -166,20 +210,6 @@ func revertNetworkFault(ctx context.Context, rec FaultRecord, reverter Reverter,
 	// Exit code 2 means "no such qdisc" — treat as success (already clean)
 	if exitCode != 0 && exitCode != 2 {
 		return fmt.Errorf("tc revert returned unexpected exit code %d", exitCode)
-	}
-	return nil
-}
-
-func revertCPUFault(ctx context.Context, rec FaultRecord, reverter Reverter) error {
-	if err := reverter.RevertResources(ctx, rec.Target); err != nil {
-		return fmt.Errorf("CPU limit revert failed: %w", err)
-	}
-	return nil
-}
-
-func revertMemoryFault(ctx context.Context, rec FaultRecord, reverter Reverter) error {
-	if err := reverter.RevertResources(ctx, rec.Target); err != nil {
-		return fmt.Errorf("memory limit revert failed: %w", err)
 	}
 	return nil
 }

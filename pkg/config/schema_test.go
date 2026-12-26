@@ -361,3 +361,17 @@ func TestScenarioStep_UnmarshalYAML_ValidStepsStillWork(t *testing.T) {
 		})
 	}
 }
+
+func TestParseWait(t *testing.T) {
+	valid := map[string]int{"5": 5, "5s": 5, "5 s": 5, "1m": 60, "1m30s": 90, "1H": 3600, "0s": 0}
+	for in, want := range valid {
+		if got, err := parseWait(in); err != nil || got != want {
+			t.Errorf("parseWait(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "abc", "-5s", "-1", "500ms", "5x"} {
+		if got, err := parseWait(in); err == nil {
+			t.Errorf("parseWait(%q) = %d, want an error", in, got)
+		}
+	}
+}

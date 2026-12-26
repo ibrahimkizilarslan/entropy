@@ -3,15 +3,19 @@ package worker_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
 	"github.com/ibrahimkizilarslan/entropy/pkg/worker"
 )
 
 func TestRunDaemonWithValidConfig(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Chdir(tmpDir) // the daemon keeps its state in ./.entropy
+	t.Setenv("ENTROPY_REGISTRY_PATH", filepath.Join(tmpDir, "registry.json"))
 	configPath := filepath.Join(tmpDir, "test_chaos.yaml")
 
 	// Create a valid config file
@@ -48,13 +52,19 @@ safety:
 	// Wait a bit for initialization
 	time.Sleep(100 * time.Millisecond)
 
-	// Send interrupt signal to our own process to stop the daemon
+	// Stop the daemon the way `entropy stop` does: with a signal, or with a
+	// stop request on Windows, which has no signals between processes.
 	p, err := os.FindProcess(os.Getpid())
 	if err != nil {
 		t.Fatalf("Failed to find own process: %v", err)
 	}
-	if err := p.Signal(os.Interrupt); err != nil {
-		t.Fatalf("Failed to send signal: %v", err)
+	if runtime.GOOS == "windows" {
+		err = utils.NewStateManager("").RequestStop(os.Getpid())
+	} else {
+		err = p.Signal(os.Interrupt)
+	}
+	if err != nil {
+		t.Fatalf("Failed to stop the daemon: %v", err)
 	}
 
 	// Wait for daemon to exit
@@ -63,7 +73,7 @@ safety:
 		if err != nil {
 			t.Errorf("Daemon exited with error: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Error("Timeout waiting for daemon to exit")
 	}
 }

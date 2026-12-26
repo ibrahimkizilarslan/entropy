@@ -5,10 +5,16 @@ package cli
 import (
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 func setupDaemon(cmd *exec.Cmd) {
-	// Windows does not support Setsid. Background process handling is OS-specific.
+	// Detached from the console of its parent, the daemon neither receives the
+	// Ctrl+C pressed in that terminal nor dies when the terminal is closed.
+	const detachedProcess = 0x00000008
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | detachedProcess,
+	}
 }
 
 func getTerminateSignal() os.Signal {

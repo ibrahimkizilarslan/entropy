@@ -132,7 +132,7 @@ Injects a specific fault into a target container. This can be a Docker lifecycle
 Pauses the scenario execution for a specified duration to allow state to propagate (e.g., waiting for an orchestrator to spin up a replacement container, or for a database connection to timeout).
 
 ```yaml
-- wait: 5s   # Supports formats like '5s', '1m', '10' (defaults to seconds)
+- wait: 5s   # Supports formats like '5s', '1m30s' and '10' (seconds)
 ```
 
 ## Running a Scenario

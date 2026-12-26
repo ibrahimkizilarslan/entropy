@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
@@ -14,6 +15,23 @@ const (
 	FaultTypeNetworkLoss  FaultType = "network_loss"
 	FaultTypeCPULimit     FaultType = "cpu_limit"
 	FaultTypeMemoryLimit  FaultType = "memory_limit"
+	FaultTypeStop         FaultType = "container_stop"
+	FaultTypePause        FaultType = "container_pause"
+)
+
+// IsLifecycle reports whether the fault took the whole container down.
+func (t FaultType) IsLifecycle() bool {
+	return t == FaultTypeStop || t == FaultTypePause
+}
+
+var (
+	// ErrTargetGone means the target no longer exists, so there is nothing
+	// left to revert.
+	ErrTargetGone = errors.New("target no longer exists")
+
+	// ErrTargetNotRunning means the target exists but has no running
+	// process. Its network namespace, and any tc rule in it, is gone.
+	ErrTargetNotRunning = errors.New("target is not running")
 )
 
 // FaultRecord represents a single persisted chaos injection.
@@ -45,8 +63,13 @@ type FaultRecord struct {
 	// Params holds fault-specific parameters needed to reconstruct revert commands.
 	// Examples:
 	//   FaultTypeNetworkDelay: {"latency_ms": 300, "jitter_ms": 50, "iface": "eth0"}
-	//   FaultTypeCPULimit:     {"cpu_quota": 50000, "cpu_period": 100000}
+	//   FaultTypeCPULimit:     {"orig_cpu_quota": 0, "orig_cpu_period": 0, "orig_nano_cpus": 0}
 	Params map[string]any `json:"params"`
+
+	// OwnerPID is the entropy process that injected the fault. While that
+	// process is alive it is responsible for the revert, so other entropy
+	// processes must not treat the record as an orphan.
+	OwnerPID int `json:"owner_pid,omitempty"`
 
 	// Reverted is true once the fault has been successfully cleaned up.
 	// Records with Reverted=true are eligible for garbage collection.
@@ -71,13 +94,8 @@ type FaultRegistry struct {
 	path    string
 	records map[string]*FaultRecord // ID → *FaultRecord
 
-	// persistMu serializes calls to persist(). Without it, concurrent
-	// Write/MarkReverted/GarbageCollect calls would all write to the same
-	// fixed temp file path (path+".tmp") and rename it independently,
-	// letting one call's write clobber another's before its rename lands —
-	// silently dropping records that were successfully added to the
-	// in-memory map. mu alone does not prevent this: it only protects the
-	// in-memory map snapshot taken at the start of persist(), not the
-	// file I/O that follows.
-	persistMu sync.Mutex
+	// updateMu serializes update() inside this process. The lock file taken
+	// by update() does the same between processes (daemon, scenario, inject
+	// and cleanup all share one registry file).
+	updateMu sync.Mutex
 }

@@ -28,16 +28,20 @@ type ContainerRuntime interface {
 	PauseContainer(ctx context.Context, name string) (*ContainerInfo, error)
 	UnpauseContainer(ctx context.Context, name string) (*ContainerInfo, error)
 	GetContainerPID(ctx context.Context, name string) (int, error)
-	UpdateContainerResources(ctx context.Context, name string, cpuQuota int64, cpuPeriod int64, memLimit int64) (*ContainerInfo, error)
-	// ScheduleResourceRestore schedules an automatic revert of resource limits after duration seconds.
-	// faultType, cpuQuota, cpuPeriod, memLimit are passed so the registry record can store the original values.
-	ScheduleResourceRestore(ctx context.Context, target string, faultType registry.FaultType, duration int, cpuQuota, cpuPeriod, memLimit int64)
-	// RevertResources resets all CPU and memory limits to unlimited (zero). Satisfies the registry.Reverter interface.
-	RevertResources(ctx context.Context, target string) error
+	// LimitCPU and LimitMemory restrict a target and remember its original
+	// limits. With a positive duration the limits are restored automatically.
+	LimitCPU(ctx context.Context, target string, cpus float64, duration *int) (*ContainerInfo, error)
+	LimitMemory(ctx context.Context, target string, bytes int64, duration *int) (*ContainerInfo, error)
+	// RevertResources and RevertLifecycle undo a recorded fault. Together with
+	// ExecCommand they satisfy registry.Reverter.
+	RevertResources(ctx context.Context, rec registry.FaultRecord) error
+	RevertLifecycle(ctx context.Context, rec registry.FaultRecord) error
 	InjectNetworkDelay(ctx context.Context, target string, latencyMs int, jitterMs int, duration *int) error
 	InjectNetworkLoss(ctx context.Context, target string, lossPercent int, duration *int) error
 	ExecCommand(ctx context.Context, name string, cmd []string) (int, error)
 	ListContainers(ctx context.Context, all bool) ([]ContainerInfo, error)
-	CleanupAll(ctx context.Context)
+	// CleanupAll reverts every fault injected through this instance. Faults
+	// that could not be reverted are reported in the error and stay recorded.
+	CleanupAll(ctx context.Context) error
 	Close()
 }

@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
@@ -8,7 +9,7 @@ import (
 )
 
 func TestNewResourceChaosManager(t *testing.T) {
-	manager := engine.NewResourceChaosManager()
+	manager := engine.NewResourceChaosManager(nil, "docker")
 
 	if manager == nil {
 		t.Fatalf("NewResourceChaosManager returned nil")
@@ -16,11 +17,13 @@ func TestNewResourceChaosManager(t *testing.T) {
 }
 
 func TestResourceChaosManagerClearAll(t *testing.T) {
-	manager := engine.NewResourceChaosManager()
+	manager := engine.NewResourceChaosManager(nil, "docker")
 
 	// In real code we can't easily add nil timers because of private fields
 	// But we can check if ClearAll works on an empty manager without crashing
-	manager.ClearAll()
+	if err := manager.ClearAll(context.Background()); err != nil {
+		t.Errorf("ClearAll on an empty manager failed: %v", err)
+	}
 
 	// Verify structure works
 	if manager == nil {

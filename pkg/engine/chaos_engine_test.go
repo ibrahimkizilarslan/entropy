@@ -2,10 +2,13 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
 	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
 )
 
@@ -246,5 +249,74 @@ func TestChaosEngine_StartCycleAsync_RecoversFromPanic(t *testing.T) {
 
 	if mock2.CallCount("StopContainer") != 1 {
 		t.Errorf("expected the engine to remain usable after a recovered panic, got %d StopContainer calls", mock2.CallCount("StopContainer"))
+	}
+}
+
+// Regression test for a run that stalled for good at max_down: the engine must
+// bring a target back and then keep injecting.
+func TestChaosEngine_RunCycle_RecoversAtMaxDown(t *testing.T) {
+	for _, action := range []string{"stop", "pause"} {
+		mock := NewMockRuntime()
+		cfg := &config.ChaosConfig{
+			Targets: []string{"service-a", "service-b"},
+			Actions: []config.ActionSpec{{Name: action}},
+			Safety:  config.SafetyConfig{MaxDown: 1},
+		}
+		var actions []string
+		e := NewChaosEngine(cfg, "docker", func(ev utils.EventRecord) { actions = append(actions, ev.Action) }, nil)
+
+		for i := 0; i < 4; i++ {
+			e.runCycle(context.Background(), mock)
+			if n := len(e.Status().DownContainers); n > 1 {
+				t.Fatalf("%s: %d targets down, max_down is 1", action, n)
+			}
+		}
+		want := []string{action, "recover", action, "recover"}
+		if !slices.Equal(actions, want) {
+			t.Errorf("%s: expected %v, got %v", action, want, actions)
+		}
+		if n := mock.CallCount("RevertLifecycle"); n != 2 {
+			t.Errorf("%s: expected 2 RevertLifecycle calls, got %d", action, n)
+		}
+	}
+}
+
+func TestChaosEngine_RecoverFailureKeepsTargetDown(t *testing.T) {
+	mock := NewMockRuntime()
+	cfg := &config.ChaosConfig{
+		Targets: []string{"service-a", "service-b"},
+		Actions: []config.ActionSpec{{Name: "stop"}},
+		Safety:  config.SafetyConfig{MaxDown: 1},
+	}
+	e := NewChaosEngine(cfg, "docker", nil, nil)
+	ctx := context.Background()
+	e.runCycle(ctx, mock)
+
+	mock.RevertErr = errors.New("daemon unavailable")
+	e.runCycle(ctx, mock)
+	if n := len(e.Status().DownContainers); n != 1 {
+		t.Fatalf("expected the target to stay down, got %d", n)
+	}
+
+	mock.RevertErr = registry.ErrTargetGone // removed in the meantime
+	e.runCycle(ctx, mock)
+	if n := len(e.Status().DownContainers); n != 0 {
+		t.Errorf("a removed target must not block max_down, got %d down", n)
+	}
+}
+
+func TestChaosEngine_DryRunRecoverDoesNotTouchRuntime(t *testing.T) {
+	mock := NewMockRuntime()
+	cfg := &config.ChaosConfig{
+		Targets: []string{"service-a"},
+		Actions: []config.ActionSpec{{Name: "stop"}},
+		Safety:  config.SafetyConfig{MaxDown: 1, DryRun: true},
+	}
+	e := NewChaosEngine(cfg, "docker", nil, nil)
+	for i := 0; i < 4; i++ {
+		e.runCycle(context.Background(), mock)
+	}
+	if len(mock.Calls) != 0 {
+		t.Errorf("dry run called the runtime: %v", mock.Calls)
 	}
 }

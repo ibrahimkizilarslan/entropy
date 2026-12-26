@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	yaml "gopkg.in/yaml.v3"
 )
@@ -37,25 +39,28 @@ func setDefaults(cfg *ChaosConfig) {
 	}
 
 	for i := range cfg.Actions {
-		if cfg.Actions[i].Name == "delay" {
-			if cfg.Actions[i].LatencyMs == 0 {
-				cfg.Actions[i].LatencyMs = 300
-			}
+		cfg.Actions[i].setDefaults()
+	}
+}
+
+// setDefaults fills in the parameters the action needs but the author left out.
+func (a *ActionSpec) setDefaults() {
+	switch a.Name {
+	case "delay":
+		if a.LatencyMs == 0 {
+			a.LatencyMs = 300
 		}
-		if cfg.Actions[i].Name == "loss" {
-			if cfg.Actions[i].LossPercent == 0 {
-				cfg.Actions[i].LossPercent = 20
-			}
+	case "loss":
+		if a.LossPercent == 0 {
+			a.LossPercent = 20
 		}
-		if cfg.Actions[i].Name == "limit_cpu" {
-			if cfg.Actions[i].CPUs == 0 {
-				cfg.Actions[i].CPUs = 0.25
-			}
+	case "limit_cpu":
+		if a.CPUs == 0 {
+			a.CPUs = 0.25
 		}
-		if cfg.Actions[i].Name == "limit_memory" {
-			if cfg.Actions[i].MemoryMB == 0 {
-				cfg.Actions[i].MemoryMB = 128
-			}
+	case "limit_memory":
+		if a.MemoryMB == 0 {
+			a.MemoryMB = 128
 		}
 	}
 }
@@ -99,6 +104,14 @@ func LoadScenario(path string) (*ScenarioConfig, error) {
 	}
 	if cfg.Name == "" {
 		cfg.Name = filepath.Base(path)
+	}
+	for i := range cfg.Steps {
+		if action := cfg.Steps[i].Action; action != nil {
+			if !slices.Contains(ValidActions, action.Name) {
+				return nil, fmt.Errorf("step %d: unknown action '%s' (valid actions: %s)", i+1, action.Name, strings.Join(ValidActions, ", "))
+			}
+			action.setDefaults()
+		}
 	}
 	return &cfg, nil
 }

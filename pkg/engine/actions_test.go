@@ -3,91 +3,10 @@ package engine
 import (
 	"context"
 	"fmt"
-	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
 )
-
-func TestNewResourceChaosManager(t *testing.T) {
-	manager := NewResourceChaosManager()
-	if manager == nil {
-		t.Fatalf("NewResourceChaosManager returned nil")
-	}
-	if manager.timers == nil {
-		t.Fatalf("Manager timers map not initialized")
-	}
-	if len(manager.timers) != 0 {
-		t.Errorf("Manager timers should be empty, got %d", len(manager.timers))
-	}
-}
-
-func TestResourceChaosManagerClearAll(t *testing.T) {
-	manager := NewResourceChaosManager()
-	mock := NewMockRuntime()
-	// Schedule some restores and then clear all
-	manager.ScheduleRestore(mock, "target-1", registry.FaultTypeCPULimit, 3600, 50000, 100000, 0)
-	manager.ScheduleRestore(mock, "target-2", registry.FaultTypeCPULimit, 3600, 50000, 100000, 0)
-
-	manager.ClearAll()
-
-	manager.mu.Lock()
-	count := len(manager.timers)
-	manager.mu.Unlock()
-	if count != 0 {
-		t.Errorf("Expected 0 timers after ClearAll, got %d", count)
-	}
-}
-
-// TestResourceChaosManager_ConcurrentScheduleRestore_DifferentTargets is a
-// regression test for the P1 lock-contention fix: scheduling a restore for
-// one target (including its registry.Write call) must not block scheduling
-// a restore for a different target. Uses a real on-disk FaultRegistry since
-// the registry's own I/O (fsync) is exactly what used to be held under
-// ResourceChaosManager.mu.
-func TestResourceChaosManager_ConcurrentScheduleRestore_DifferentTargets(t *testing.T) {
-	regPath := filepath.Join(t.TempDir(), "registry.json")
-	reg, err := registry.Open(regPath)
-	if err != nil {
-		t.Fatalf("failed to open registry: %v", err)
-	}
-
-	manager := NewResourceChaosManager()
-	manager.SetRegistry(reg)
-	mock := NewMockRuntime()
-
-	var wg sync.WaitGroup
-	targets := []string{"target-a", "target-b", "target-c"}
-	for _, target := range targets {
-		wg.Add(1)
-		go func(tgt string) {
-			defer wg.Done()
-			manager.ScheduleRestore(mock, tgt, registry.FaultTypeCPULimit, 3600, 50000, 100000, 0)
-		}(target)
-	}
-	wg.Wait()
-
-	manager.mu.Lock()
-	timerCount := len(manager.timers)
-	recordCount := len(manager.activeRecordIDs)
-	manager.mu.Unlock()
-
-	if timerCount != len(targets) {
-		t.Errorf("expected %d timers after concurrent schedules, got %d", len(targets), timerCount)
-	}
-	if recordCount != len(targets) {
-		t.Errorf("expected %d registry records after concurrent schedules, got %d", len(targets), recordCount)
-	}
-
-	active := reg.ListActive()
-	if len(active) != len(targets) {
-		t.Errorf("expected %d active registry records on disk, got %d", len(targets), len(active))
-	}
-
-	manager.ClearAll()
-}
 
 func TestActionHandlersMapExists(t *testing.T) {
 	expectedActions := []string{
@@ -201,8 +120,8 @@ func TestDispatch_LimitCPU(t *testing.T) {
 	if info.Name != "service-a" {
 		t.Errorf("Expected name 'service-a', got '%s'", info.Name)
 	}
-	if mock.CallCount("UpdateContainerResources") != 1 {
-		t.Errorf("Expected 1 UpdateContainerResources call, got %d", mock.CallCount("UpdateContainerResources"))
+	if mock.CallCount("LimitCPU") != 1 {
+		t.Errorf("Expected 1 LimitCPU call, got %d", mock.CallCount("LimitCPU"))
 	}
 }
 
@@ -218,8 +137,20 @@ func TestDispatch_LimitMemory(t *testing.T) {
 	if info.Name != "service-a" {
 		t.Errorf("Expected name 'service-a', got '%s'", info.Name)
 	}
-	if mock.CallCount("UpdateContainerResources") != 1 {
-		t.Errorf("Expected 1 UpdateContainerResources call, got %d", mock.CallCount("UpdateContainerResources"))
+	if mock.CallCount("LimitMemory") != 1 {
+		t.Errorf("Expected 1 LimitMemory call, got %d", mock.CallCount("LimitMemory"))
+	}
+}
+
+func TestDispatch_RejectsNonPositiveLimits(t *testing.T) {
+	mock := NewMockRuntime()
+	for _, name := range []string{"limit_cpu", "limit_memory"} {
+		if _, err := Dispatch(context.Background(), config.ActionSpec{Name: name}, mock, "service-a"); err == nil {
+			t.Errorf("%s without a value should be rejected", name)
+		}
+	}
+	if len(mock.Calls) != 0 {
+		t.Errorf("the runtime must not be called, got %v", mock.Calls)
 	}
 }
 
