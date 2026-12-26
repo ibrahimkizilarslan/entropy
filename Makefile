@@ -30,7 +30,7 @@ help:
 
 # Build the entropy binary with version info from git
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-LDFLAGS := -X github.com/ibrahimkizilarslan/entropy/pkg/cli.Version=$(VERSION)
+LDFLAGS := -X github.com/ibrahimkizilarslan/entropy/v3/pkg/cli.Version=$(VERSION)
 
 build:
 	@echo "Building entropy $(VERSION)..."

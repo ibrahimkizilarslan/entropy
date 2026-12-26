@@ -78,7 +78,7 @@ package cli_test
 
 import (
 	"testing"
-	"github.com/ibrahimkizilarslan/entropy/tests/common"
+	"github.com/ibrahimkizilarslan/entropy/v3/tests/common"
 )
 
 func TestMyFeature(t *testing.T) {
@@ -148,7 +148,7 @@ dlv test ./tests/cli
 ## Common Issues
 
 ### Import Errors
-Ensure imports use the full path: `github.com/ibrahimkizilarslan/entropy/pkg/config`
+Ensure imports use the full path: `github.com/ibrahimkizilarslan/entropy/v3/pkg/config`
 
 ### Package Not Found
 Tests are in `tests/` directory but import from `pkg/`. Run tests with:

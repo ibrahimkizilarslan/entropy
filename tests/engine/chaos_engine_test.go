@@ -3,7 +3,7 @@ package engine_test
 import (
 	"testing"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
 )
 
 func TestNewChaosEngine(t *testing.T) {

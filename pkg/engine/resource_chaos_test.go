@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // fakeLimits is a resourceBackend that keeps the limits in memory.

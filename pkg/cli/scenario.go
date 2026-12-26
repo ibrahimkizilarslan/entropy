@@ -7,16 +7,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/engine"
-	"github.com/ibrahimkizilarslan/entropy/pkg/reporter"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/engine"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/reporter"
 	"github.com/pterm/pterm"
 	"github.com/spf13/cobra"
 )
 
 // Version can be set at build time via ldflags:
 //
-//	go build -ldflags "-X github.com/ibrahimkizilarslan/entropy/pkg/cli.Version=v1.0.0"
+//	go build -ldflags "-X github.com/ibrahimkizilarslan/entropy/v3/pkg/cli.Version=v1.0.0"
 var Version = "dev"
 
 var (

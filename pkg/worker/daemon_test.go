@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
-	"github.com/ibrahimkizilarslan/entropy/pkg/utils"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/utils"
 )
 
 func TestRunDaemonWithValidConfig(t *testing.T) {

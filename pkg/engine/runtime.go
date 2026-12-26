@@ -3,7 +3,7 @@ package engine
 import (
 	"context"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // ContainerInfo represents the standardized output of a container's state,

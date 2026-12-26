@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
 )
 
 type PrometheusResponse struct {

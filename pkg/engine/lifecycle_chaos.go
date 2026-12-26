@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // lifecycleReverter brings the target of a stop or pause record back to running.

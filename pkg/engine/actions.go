@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
 )
 
 // runtimeTypeName returns a stable string identifier for a ContainerRuntime instance.

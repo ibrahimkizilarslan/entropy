@@ -18,7 +18,7 @@ builds:
     main: ./cmd/entropy
     binary: entropy
     ldflags:
-      - -X github.com/ibrahimkizilarslan/entropy/pkg/cli.Version={{.Version}}
+      - -X github.com/ibrahimkizilarslan/entropy/v3/pkg/cli.Version={{.Version}}
 
 archives:
   - format: tar.gz

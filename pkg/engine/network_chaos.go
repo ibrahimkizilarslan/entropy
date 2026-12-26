@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/registry"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/registry"
 )
 
 // safeNamePattern allows only safe characters in container names to prevent command injection

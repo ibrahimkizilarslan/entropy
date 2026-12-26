@@ -3,7 +3,7 @@ package cli_test
 import (
 	"testing"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/cli"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/cli"
 )
 
 func TestRootCommand(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
 )
 
 // DefaultStepTimeout is the maximum time a single inject or probe step can take

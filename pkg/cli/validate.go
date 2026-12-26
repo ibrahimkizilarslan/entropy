@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/ibrahimkizilarslan/entropy/pkg/config"
+	"github.com/ibrahimkizilarslan/entropy/v3/pkg/config"
 	"github.com/pterm/pterm"
 	"github.com/spf13/cobra"
 )
